@@ -1,0 +1,153 @@
+# Slurm on UBELIX
+
+Read the live values with `ubelix-facts.sh`. This file explains the model; it does not
+list current limits, because those drift.
+
+## The account / partition / QoS triple
+
+Slurm here decides three things separately, and all three must agree:
+
+- **`--account`** — who pays. `gratis` (free), `paygo` (billed, needs `--wckey`),
+  `invest` (prepaid by a group), `teaching` (needs a reservation).
+- **`--partition`** — which hardware. Each partition publishes an `AllowQos` list.
+- **`--qos`** — the limits: wall time, job count, and per-user caps per GPU type.
+
+Your account grants a set of QoS. The partition accepts a set of QoS. You need one in
+both sets. This intersection is what `ubelix-facts.sh` prints under *PARTITIONS I CAN USE*
+and *MY ACCOUNTS -> QOS*.
+
+```bash
+sacctmgr -nP show assoc user=$USER format=Account,QOS       # what you hold
+scontrol show partition <name> | tr ' ' '\n' | grep AllowQos # what it takes
+sqos                                                         # the caps themselves
+```
+
+### Free vs billed
+
+`gratis` costs nothing and is the default assumption. `paygo` bills a project and needs
+`--wckey=<PROJECT>`. Do not submit on `paygo` without the user saying so.
+
+`gpu-invest` with `job_gpu_preemptable` is the interesting case: it is **free**, and it
+gets you onto the same H100/RTX4090 nodes as the billed `gpu` partition, by using investor
+capacity that is currently idle. The catch is preemption — see below.
+
+### Preemption
+
+A preemptable QoS means your job can be killed when the investing group wants its nodes
+back. Slurm then **requeues it from the beginning**; it is not resumed or checkpointed for
+you. Plan for it:
+
+- checkpoint periodically and resume from the checkpoint on restart, or
+- keep jobs short enough that losing one is cheap, or
+- use a non-preemptable QoS and accept the tighter caps or the billing.
+
+Set `--requeue` or `--no-requeue` explicitly so the behaviour is a decision, not a surprise.
+
+## Wall time
+
+```
+effective limit = min(partition MaxTime, QoS MaxWall)
+```
+
+Whichever is smaller wins. This is why a QoS documented as 96 h delivers 24 h on a
+partition capped at 24 h. `sbatch-preflight.sh` computes the effective limit for you.
+
+Never omit `--time`. The fallback is the partition `DefaultTime` — one hour — and the job
+is killed there with `DUE TO TIME LIMIT`.
+
+## Memory
+
+`--mem` is per node; `--mem-per-cpu` is per allocated CPU. Set exactly one.
+
+The GPU partitions define `DefMemPerCPU`, so leaving memory unset does not mean "as much as
+the node has" — it means roughly 2 GB per CPU. This produces jobs that die in the dataloader
+with no useful message. The CPU partitions have no such default.
+
+After a job, `seff <id>` and `sacct -j <id> --format=MaxRSS,ReqMem` tell you whether the
+request matched what was used. Use them to size the next submission rather than guessing
+upward.
+
+## GPUs
+
+```
+#SBATCH --gres=gpu:<type>:<count>
+```
+
+The type string must match the cluster exactly — `ubelix-facts.sh` lists the current set.
+Omitting the type gets you whichever kind is free, which makes runs irreproducible and
+makes VRAM assumptions unsafe.
+
+Three separate ceilings apply, and they are checked independently:
+
+1. GPUs of that type on a single node.
+2. Your per-user cap for that type under that QoS (`sqos`). A cap of `0` means unavailable.
+3. Your total-GPU cap under that QoS.
+
+Exceeding (2) or (3) is an immediate rejection — those QoS carry `DenyOnLimit` — reported
+as `QOSMaxGRESPerUser`.
+
+Inside the job, do **not** re-request the GPUs with `srun --gres=...`. The allocation
+already holds them and the step will fail with `Invalid generic resource (gres)
+specification`. Call the program directly.
+
+## Job arrays
+
+Preferred over a shell loop that calls `sbatch` N times — one submission, one job id,
+better scheduling.
+
+```
+#SBATCH --array=0-99%10          # 100 tasks, at most 10 running at once
+#SBATCH --output=slurm-%A_%a.out # %A array job id, %a task index
+```
+
+Always throttle with `%`. Flooding the queue hurts your fair-share priority for everything
+else you run. `MaxArraySize` is a cluster setting; check with
+`scontrol show config | grep MaxArray`.
+
+Inside, `$SLURM_ARRAY_TASK_ID` selects the work item.
+
+## Dependencies
+
+```bash
+jid=$(sbatch --parsable step1.sh)
+sbatch --dependency=afterok:$jid step2.sh
+```
+
+`--parsable` prints just the job id, which is what you want when scripting. Useful kinds:
+`afterok` (only if it succeeded), `afterany`, `afternotok`, `singleton` (serialise jobs
+sharing a name).
+
+## Monitoring
+
+```bash
+squeue --me                                              # what is queued and running
+squeue --me --start                                      # estimated start times
+squeue --me -o '%.10i %.9P %.20j %.8T %.10M %.6D %R'     # with the pending reason
+scontrol show job <id>                                   # everything about one job
+sacct -j <id> --format=JobID,JobName,State,Elapsed,MaxRSS,ReqTRES,ExitCode
+sacct -u $USER -S today --format=JobID,State,Elapsed     # today's history
+seff <id>                                                # efficiency after completion
+scancel <id>  /  scancel -u $USER  /  scancel --name=<job-name>
+```
+
+Pending with reason `Priority` or `Resources` is normal, not a fault. The GPU partitions
+are often fully allocated and multi-hour waits are routine. Check `squeue --me --start`,
+report the estimate, and stop — do not poll in a loop.
+
+## Interactive work
+
+```bash
+srun --partition=epyc2 --qos=job_gratis --account=gratis \
+     --cpus-per-task=4 --mem=8G --time=01:00:00 --pty bash
+```
+
+For GPU work, add `--gres=gpu:rtx4090:1` and use a GPU partition/QoS pair. The `paygo`
+account also has `job_interactive`, which trades a shorter wall clock for higher priority.
+
+The OnDemand web interface is the other route; see `ondemand.md`.
+
+## Billing
+
+Cost scales with what you *reserve*, not what you use, weighted across CPU, memory and GPU
+(`TRESBillingWeights` on each partition). Asking for a whole node to run a single-threaded
+script is charged as a whole node. Right-size with `seff` after the first run.

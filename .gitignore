@@ -1,0 +1,5 @@
+*.bak-*
+*.sif
+slurm-*.out
+slurm-*.err
+logs/
