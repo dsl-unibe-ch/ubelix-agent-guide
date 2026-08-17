@@ -58,8 +58,11 @@ is "lowercase g"           "4096"   "$(mem_to_mb 4g)"
 is "mixed case Gb"         "4096"   "$(mem_to_mb 4Gb)"
 is "empty"                 "-1"     "$(mem_to_mb '')"
 # --mem=0 means ALL memory on the node, so it gets its own sentinel and is never
-# compared against a cap as though it were nothing.
-is "zero is special"       "-3"     "$(mem_to_mb 0)"
+# compared against a cap as though it were nothing. Slurm treats every zero spelling
+# identically, units included — reading "0G" as literal zero let it slip past a cap.
+for z in 0 00 0K 0M 0G 0T 0KB 0MB 0GB 0TB; do
+    is "zero form $z"      "-3"     "$(mem_to_mb "$z")"
+done
 # Malformed: Slurm rejects all of these, so they must not coerce to a number.
 is "letters rejected"      "-2"     "$(mem_to_mb abc)"
 is "decimal rejected"      "-2"     "$(mem_to_mb 4.5G)"

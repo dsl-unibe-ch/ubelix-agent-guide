@@ -49,6 +49,23 @@ skip() { SKIP=$((SKIP+1)); printf '  %-40s skipped (%s)\n' "$1" "$2"; }
 have_qos() { user_qos | grep -qx "$1"; }
 have_acct() { user_accounts | grep -qx "$1"; }
 
+# Emit the --account (and --wckey when billed) that actually grants a QoS. Getting this
+# wrong makes a test agree for the wrong reason: both sides reject on the account, and
+# whatever the case was meant to probe never gets exercised.
+acct_args() {
+    local q="$1" a
+    a=$(accounts_for_qos "$q" | grep -vx paygo | head -n1)
+    if [ -n "$a" ]; then printf -- '--account=%s' "$a"; return 0; fi
+    a=$(accounts_for_qos "$q" | head -n1)
+    [ -n "$a" ] || return 1
+    if [ "$a" = paygo ]; then
+        local w; w=$(swckeys 2>/dev/null | head -n1)
+        [ -n "$w" ] || return 1
+        printf -- '--account=paygo --wckey=%s' "$w"; return 0
+    fi
+    printf -- '--account=%s' "$a"
+}
+
 BASE="--nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G"
 
 echo "free CPU"
@@ -123,6 +140,60 @@ if have_qos job_gratis; then
     fi
 else
     skip "memory grammar" "no job_gratis"
+fi
+
+echo "--mem=0 means ALL node memory, so a memory cap must still be honoured"
+# Find, from live data, a QoS with a finite memory cap that a whole node would breach,
+# and one with no cap at all. Nothing here is hardcoded to today's configuration.
+capped=""; uncapped=""
+for q in $(user_qos); do
+    for p in epyc2 bdw; do
+        partition_exists "$p" || continue
+        printf '%s\n' "$(part_field "$p" AllowQos)" | tr ',' '\n' | grep -qx "$q" || continue
+        c=$(qos_cap "$q" mem); nodemem=$(partition_min_mem "$p")
+        [ "${nodemem:-0}" -gt 0 ] || continue
+        if [ -z "$c" ] && [ -z "$uncapped" ]; then
+            uncapped="$q $p"
+        elif [ -n "$c" ] && [ -z "$capped" ] && [ "$nodemem" -gt "$(mem_to_mb "$c")" ]; then
+            capped="$q $p"
+        fi
+    done
+done
+
+if [ -n "$capped" ]; then
+    # shellcheck disable=SC2086
+    set -- $capped; q=$1; p=$2
+    if AA=$(acct_args "$q"); then
+        for z in 0 00 0M 0G 0GB; do
+            # shellcheck disable=SC2086
+            check "--mem=$z under capped $q" $AA --partition="$p" --qos="$q" \
+                --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem="$z"
+        done
+        node_cap=$(qos_cap "$q" node)
+        if [ -z "$node_cap" ] || [ "$node_cap" -ge 2 ]; then
+            # shellcheck disable=SC2086
+            check "--mem=0 on 2 nodes under capped $q" $AA --partition="$p" \
+                --qos="$q" --time=00:10:00 --nodes=2 --ntasks=2 --cpus-per-task=1 --mem=0
+        fi
+    else
+        skip "--mem=0 vs a cap" "no usable account grants $q"
+    fi
+else
+    skip "--mem=0 vs a cap" "no QoS with a memory cap a whole node would exceed"
+fi
+
+if [ -n "$uncapped" ]; then
+    # shellcheck disable=SC2086
+    set -- $uncapped; q=$1; p=$2
+    if AA=$(acct_args "$q"); then
+        # shellcheck disable=SC2086
+        check "--mem=0 under uncapped $q" $AA --partition="$p" --qos="$q" \
+            --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0
+    else
+        skip "--mem=0 without a cap" "no usable account grants $q"
+    fi
+else
+    skip "--mem=0 without a cap" "no reachable QoS lacks a memory cap"
 fi
 
 echo "malformed resource counts must be rejected, valid ranges must not"
