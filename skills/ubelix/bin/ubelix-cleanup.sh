@@ -148,7 +148,9 @@ echo
 quota 2>/dev/null
 echo
 echo "=== directories by file count (depth 3) ==="
-du --inodes -d3 "\$HOME" 2>/dev/null | sort -rn | head -120
+# sed, not head: head closes the pipe after N lines, sort dies on SIGPIPE, and with
+# pipefail the whole job exits 141 despite having produced a perfectly good report.
+du --inodes -d3 "\$HOME" 2>/dev/null | sort -rn | sed -n '1,120p'
 EOF
     chmod +x "$JOB"
     echo "wrote $JOB"

@@ -46,8 +46,13 @@ Check `SLURM_JOB_END_TIME` before starting anything long inside one.
 10. **Never guess a module name.** They are EasyBuild-style with a toolchain suffix
    (`Python/3.11.3-GCCcore-12.3.0`, not `python3`). Use `module spider <name>` to find the
    real string.
-11. **Ask before submitting anything that costs money.** `--account=paygo` is billed.
-    `--account=gratis` is free. If the user has not said which, ask.
+11. **Never spend money without being told to.** The policy, in full:
+    - While drafting and preflighting, default to `gratis` when `ubelix-facts.sh` shows you
+      hold it. Do not stop to ask — write the script and say which account you used.
+    - `--account=paygo` is billed and needs a valid `--wckey`. Never submit on it unless
+      the user asked for it in this conversation.
+    - Before any real `sbatch`, state the account you are about to use. Ask first only if
+      it is billed, or if the right choice is genuinely ambiguous.
 12. **The user's shell shortcuts are interactive-only.** Their aliases and functions do not
     exist inside a batch job — a non-login, non-interactive shell never sources `.bashrc`.
     Understand them when the user speaks, but always write the **expansion** into a job

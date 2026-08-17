@@ -146,28 +146,47 @@ if [ "$MODE" = project ]; then
     PROJECT=$(cd -- "$PROJECT" && pwd)
     echo "installing into project: $PROJECT"
 
-    # AGENTS.md is inlined so the project stays self-contained for collaborators who
-    # do not have this guide checked out.
+    # Merge into a marked block rather than overwriting: these files routinely already
+    # exist and hold the project's own instructions, which must survive.
+    echo
+    echo "instructions (existing content preserved)"
+    body=$(cat "$REPO/AGENTS.md")
     for f in AGENTS.md .github/copilot-instructions.md; do
-        act "write $PROJECT/$f"
-        run mkdir -p "$(dirname -- "$PROJECT/$f")"
-        run cp "$REPO/AGENTS.md" "$PROJECT/$f"
+        write_block "$PROJECT/$f" "$body"
     done
-
-    act "write $PROJECT/CLAUDE.md"
-    if [ "$DRY" = 0 ]; then
-        cat > "$PROJECT/CLAUDE.md" <<EOF
-@AGENTS.md
+    write_block "$PROJECT/CLAUDE.md" "@AGENTS.md
 
 For Slurm, storage, module, container or OnDemand work on UBELIX, use the **ubelix**
-skill. If it is not installed, the full guide lives at:
-$REPO
-EOF
+skill in .claude/skills/ubelix/."
+
+    # A colleague who receives only the instruction files cannot follow them: they
+    # reference templates and reference pages that would not exist in their checkout.
+    # Ship the skill itself, which carries its own assets.
+    echo
+    echo "skill + assets"
+    act "copy skill to $PROJECT/.claude/skills/ubelix"
+    if [ "$DRY" = 0 ]; then
+        mkdir -p "$PROJECT/.claude/skills"
+        rm -rf "$PROJECT/.claude/skills/ubelix"
+        cp -R "$REPO/skills/ubelix" "$PROJECT/.claude/skills/ubelix"
+    fi
+    if [ "$WITH_DSL" = 1 ]; then
+        act "copy dsl skill to $PROJECT/.claude/skills/ubelix-dsl"
+        if [ "$DRY" = 0 ]; then
+            rm -rf "$PROJECT/.claude/skills/ubelix-dsl"
+            cp -R "$REPO/skills/ubelix-dsl" "$PROJECT/.claude/skills/ubelix-dsl"
+        fi
     fi
 
     echo
-    echo "done. Commit AGENTS.md, CLAUDE.md and .github/copilot-instructions.md."
-    echo "Claude Code, Codex and Copilot each read one of them."
+    echo "done. Commit these:"
+    echo "    AGENTS.md                        Codex, and any AGENTS.md-aware tool"
+    echo "    CLAUDE.md                        Claude Code"
+    echo "    .github/copilot-instructions.md  GitHub Copilot"
+    echo "    .claude/skills/ubelix/           the skill, read by both Claude Code and Copilot"
+    echo
+    echo "Note: --uninstall only reverses a global install. To remove this, delete the"
+    echo "block marked '$BEGIN' from the three files and drop .claude/skills/ubelix."
     exit 0
 fi
 

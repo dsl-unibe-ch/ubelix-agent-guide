@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# live-tests.sh — check preflight's verdict against Slurm's own.
+#
+# For each case, `sbatch --test-only` is asked whether it would accept the request, and
+# sbatch-preflight.sh is asked the same thing. They must agree. --test-only never queues
+# or runs anything, so this costs nothing even on a billed account.
+#
+# Cases are built from YOUR live entitlements, not from hardcoded cluster configuration —
+# if you hold no paygo account the paid cases are skipped rather than failing.
+#
+#   tests/live-tests.sh
+#
+set -uo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd -- "$HERE/.." && pwd)
+# shellcheck source=../skills/ubelix/bin/_ubelix_lib.sh
+. "$REPO/bin/_ubelix_lib.sh"
+
+have sbatch || { echo "no Slurm client — run this on UBELIX." >&2; exit 2; }
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ubelix-live.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+# Preflight now checks the *working directory*, so run from somewhere shared or every
+# case fails on that instead of on what it is meant to test.
+cd "$HOME" || exit 1
+
+PASS=0; FAIL=0; SKIP=0
+
+check() {
+    local name="$1"; shift
+    local slurm preflight
+    if sbatch --test-only --wrap=true "$@" 2>&1 | grep -q '^sbatch: Job'; then
+        slurm=ACCEPT; else slurm=reject; fi
+    { echo '#!/bin/bash'; printf '#SBATCH %s\n' "$@"; echo true; } > "$WORK/job.sh"
+    if "$REPO/bin/sbatch-preflight.sh" "$WORK/job.sh" >/dev/null 2>&1; then
+        preflight=ACCEPT; else preflight=reject; fi
+    if [ "$slurm" = "$preflight" ]; then
+        PASS=$((PASS+1))
+        printf '  %-40s %s\n' "$name" "$slurm"
+    else
+        FAIL=$((FAIL+1))
+        printf '  %-40s slurm=%s preflight=%s   MISMATCH\n' "$name" "$slurm" "$preflight"
+    fi
+}
+
+skip() { SKIP=$((SKIP+1)); printf '  %-40s skipped (%s)\n' "$1" "$2"; }
+
+have_qos() { user_qos | grep -qx "$1"; }
+have_acct() { user_accounts | grep -qx "$1"; }
+
+BASE="--nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G"
+
+echo "free CPU"
+if have_qos job_gratis; then
+    # shellcheck disable=SC2086
+    check "baseline, everything in range" --account=gratis --partition=epyc2 --qos=job_gratis --time=01:00:00 $BASE
+else
+    skip "baseline" "no job_gratis"
+fi
+
+echo "QoS TRES caps must be enforced on TOTAL resources"
+if have_qos job_debug; then
+    cpu_cap=$(qos_cap job_debug cpu)
+    mem_cap=$(qos_cap job_debug mem)
+    node_cap=$(qos_cap job_debug node)
+    [ -n "$cpu_cap" ] && check "cpus over the per-user cap" \
+        --account=gratis --partition=epyc2 --qos=job_debug --time=00:10:00 \
+        --nodes=1 --ntasks=1 --cpus-per-task=$(( cpu_cap * 3 )) --mem=1G
+    [ -n "$mem_cap" ] && check "memory over the per-user cap" \
+        --account=gratis --partition=epyc2 --qos=job_debug --time=00:10:00 \
+        --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=$(( $(mem_to_mb "$mem_cap") * 3 ))M
+    [ -n "$node_cap" ] && check "nodes over the per-user cap" \
+        --account=gratis --partition=epyc2 --qos=job_debug --time=00:10:00 \
+        --nodes=$(( node_cap * 2 )) --ntasks=$(( node_cap * 2 )) --cpus-per-task=1 --mem=1G
+    # Zero-day day-syntax: 0-12:00 is twelve hours, well past a short debug QoS.
+    # shellcheck disable=SC2086
+    check "0-12:00 is 12h, not 12min" \
+        --account=gratis --partition=epyc2 --qos=job_debug --time=0-12:00 $BASE
+else
+    skip "TRES caps" "no job_debug"
+fi
+
+echo "PartitionTimeLimit lets a QoS exceed the partition ceiling"
+WCKEY=$(swckeys 2>/dev/null | head -n1)
+if have_acct paygo && [ -n "$WCKEY" ] && have_qos job_cpu_long; then
+    part_max=$(slurm_time_secs "$(part_field epyc2 MaxTime)")
+    over=$(( part_max / 86400 + 1 ))
+    # shellcheck disable=SC2086
+    check "over partition limit, QoS has the flag" \
+        --account=paygo --wckey="$WCKEY" --partition=epyc2 --qos=job_cpu_long \
+        --time=${over}-00:00:00 $BASE
+    # shellcheck disable=SC2086
+    check "same request, QoS without the flag" \
+        --account=paygo --wckey="$WCKEY" --partition=epyc2 --qos=job_cpu \
+        --time=${over}-00:00:00 $BASE
+    long_max=$(( $(slurm_time_secs "$(qos_field job_cpu_long 2)") / 86400 + 1 ))
+    # shellcheck disable=SC2086
+    check "past the QoS's own MaxWall" \
+        --account=paygo --wckey="$WCKEY" --partition=epyc2 --qos=job_cpu_long \
+        --time=${long_max}-00:00:00 $BASE
+else
+    skip "PartitionTimeLimit" "needs paygo + a wckey + job_cpu_long"
+fi
+
+echo "GPU caps count total GPUs, not per node"
+if have_qos job_gpu_preemptable; then
+    # Pick a type whose cap is >= 2, so "cap per node x 2 nodes" is genuinely over it.
+    gtype=""; cap=""
+    for t in $(partition_gpu_types gpu-invest); do
+        c=$(qos_gpu_cap job_gpu_preemptable "$t")
+        if [ -n "$c" ] && [ "$c" -ge 2 ]; then gtype="$t"; cap="$c"; break; fi
+    done
+    if [ -n "$gtype" ]; then
+        check "within cap on one node" \
+            --account=gratis --partition=gpu-invest --qos=job_gpu_preemptable \
+            --time=01:00:00 --nodes=1 --ntasks=1 --cpus-per-task=2 --mem=8G \
+            --gres=gpu:"$gtype":1
+        check "per-node value x nodes exceeds cap" \
+            --account=gratis --partition=gpu-invest --qos=job_gpu_preemptable \
+            --time=01:00:00 --nodes=2 --ntasks=2 --cpus-per-task=2 --mem=8G \
+            --gres=gpu:"$gtype":"$cap"
+    else
+        skip "GPU caps" "no usable gpu type/cap on gpu-invest"
+    fi
+else
+    skip "GPU caps" "no job_gpu_preemptable"
+fi
+
+echo
+if [ "$FAIL" -eq 0 ]; then
+    printf '%s%d matched, %d skipped.%s\n' "${C_GRN:-}" "$PASS" "$SKIP" "${C_OFF:-}"
+    exit 0
+else
+    printf '%s%d matched, %d MISMATCHED, %d skipped.%s\n' "${C_RED:-}" "$PASS" "$FAIL" "$SKIP" "${C_OFF:-}"
+    exit 1
+fi

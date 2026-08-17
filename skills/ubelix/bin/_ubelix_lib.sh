@@ -87,21 +87,35 @@ accounts_for_qos() {
 
 # ---------------------------------------------------------------- unit parsing
 
-# Slurm walltime -> seconds. -1 means unlimited/unset.
-# Accepts: MM | MM:SS | HH:MM:SS | D-HH | D-HH:MM | D-HH:MM:SS | UNLIMITED
+# Slurm walltime -> seconds.  -1 = unlimited/unset.  -2 = malformed.
+#
+# Documented formats (man sbatch): minutes | minutes:seconds | hours:minutes:seconds
+#                                | days-hours | days-hours:minutes | days-hours:minutes:seconds
+#
+# Whether day syntax applies is decided by the presence of the '-', NOT by the day value:
+# "0-12:00" is twelve hours, not twelve minutes. Getting that wrong silently converts a
+# half-day request into a twelve-minute one.
 slurm_time_secs() {
     awk -v t="$1" 'BEGIN {
         if (t == "" || t ~ /^(UNLIMITED|INFINITE|Infinite|infinite|NONE)$/) { print -1; exit }
-        d = 0
-        if (t ~ /-/) { i = index(t, "-"); d = substr(t, 1, i-1) + 0; t = substr(t, i+1) }
-        n = split(t, p, ":")
-        if (d > 0) {
-            h = (n >= 1 ? p[1] + 0 : 0); m = (n >= 2 ? p[2] + 0 : 0); s = (n >= 3 ? p[3] + 0 : 0)
-        } else if (n == 1) {                      # bare number = minutes
+        has_day = 0
+        if (t ~ /^[0-9]+-/) {
+            has_day = 1
+            i = index(t, "-"); d = substr(t, 1, i-1) + 0; rest = substr(t, i+1)
+        } else if (t ~ /-/) {          # a dash anywhere else is malformed
+            print -2; exit
+        } else {
+            d = 0; rest = t
+        }
+        if (rest !~ /^[0-9]+(:[0-9]+){0,2}$/) { print -2; exit }
+        n = split(rest, p, ":")
+        if (has_day) {                 # D-H[:M[:S]]
+            h = p[1] + 0; m = (n >= 2 ? p[2] + 0 : 0); s = (n >= 3 ? p[3] + 0 : 0)
+        } else if (n == 1) {           # M
             h = 0; m = p[1] + 0; s = 0
-        } else if (n == 2) {                      # MM:SS
+        } else if (n == 2) {           # M:S
             h = 0; m = p[1] + 0; s = p[2] + 0
-        } else {                                  # HH:MM:SS
+        } else {                       # H:M:S
             h = p[1] + 0; m = p[2] + 0; s = p[3] + 0
         }
         print d*86400 + h*3600 + m*60 + s
@@ -133,19 +147,66 @@ mem_to_mb() {
     }'
 }
 
-# ---------------------------------------------------------------- gres helpers
+# ------------------------------------------------------------------ qos limits
 
-# Per-user cap for a GPU type under a QoS, from MaxTRESPU (col 3).
-# Echoes the number, or "" when the QoS sets no cap for that type.
-qos_gpu_cap() {
-    local qos="$1" gputype="$2"
-    qos_field "$qos" 3 | tr ',' '\n' |
-        awk -F'=' -v k="gres/gpu:$gputype" '$1 == k { print $2; exit }'
+# Does a QoS carry a given flag (col 8)? e.g. PartitionTimeLimit, DenyOnLimit.
+qos_has_flag() {
+    qos_field "$1" 8 | tr ',' '\n' | grep -qx "$2"
 }
 
-qos_gpu_cap_total() {
-    qos_field "$1" 3 | tr ',' '\n' | awk -F'=' '$1 == "gres/gpu" { print $2; exit }'
+# Effective wall-time ceiling in seconds for a partition/QoS pair.
+#
+# Normally min(partition MaxTime, QoS MaxWall). But a QoS flagged PartitionTimeLimit is
+# permitted to override the partition's limit, so only its own MaxWall applies — verified
+# against `sbatch --test-only`: job_cpu_long (16d, PartitionTimeLimit) accepts 5 days on
+# epyc2 whose MaxTime is 4 days, while job_cpu (no flag) is rejected at 4 days.
+# -1 means no limit.
+effective_time_limit() {
+    local part="$1" qos="$2" pl=-1 ql=-1
+    [ -n "$part" ] && pl=$(slurm_time_secs "$(part_field "$part" MaxTime)")
+    [ -n "$qos" ]  && ql=$(slurm_time_secs "$(qos_field "$qos" 2)")
+    [ "$pl" = -2 ] && pl=-1
+    [ "$ql" = -2 ] && ql=-1
+    if [ -n "$qos" ] && qos_has_flag "$qos" PartitionTimeLimit; then
+        echo "$ql"; return
+    fi
+    if [ "$pl" -lt 0 ]; then echo "$ql"; return; fi
+    if [ "$ql" -lt 0 ]; then echo "$pl"; return; fi
+    [ "$ql" -lt "$pl" ] && echo "$ql" || echo "$pl"
 }
+
+# Which of the pair produced the effective limit, for the error message.
+effective_time_source() {
+    local part="$1" qos="$2" pl=-1 ql=-1
+    [ -n "$part" ] && pl=$(slurm_time_secs "$(part_field "$part" MaxTime)")
+    [ -n "$qos" ]  && ql=$(slurm_time_secs "$(qos_field "$qos" 2)")
+    if [ -n "$qos" ] && qos_has_flag "$qos" PartitionTimeLimit; then
+        echo "qos $qos (PartitionTimeLimit overrides the partition)"; return
+    fi
+    if [ "$pl" -ge 0 ] && { [ "$ql" -lt 0 ] || [ "$pl" -le "$ql" ]; }; then
+        echo "partition $part"
+    else
+        echo "qos $qos"
+    fi
+}
+
+# ---------------------------------------------------------------- TRES parsing
+
+# tres_cap <tres-string> <key>  ->  the cap for that key, or "" if unset.
+# Keys look like: cpu, mem, node, gres/gpu, gres/gpu:h100
+# Exact key match — "gres/gpu" must not match "gres/gpu:h100".
+tres_cap() {
+    printf '%s' "$1" | tr ',' '\n' |
+        awk -F'=' -v k="$2" '$1 == k { print $2; exit }'
+}
+
+# Per-user caps for a QoS come from MaxTRESPU (col 3).
+qos_cap()  { tres_cap "$(qos_field "$1" 3)" "$2"; }
+# Cluster-wide caps for the QoS as a whole come from GrpTRES (col 6).
+qos_grp()  { tres_cap "$(qos_field "$1" 6)" "$2"; }
+
+qos_gpu_cap()       { qos_cap "$1" "gres/gpu:$2"; }
+qos_gpu_cap_total() { qos_cap "$1" "gres/gpu"; }
 
 # GPU types present on a partition, from its TRES= field.
 partition_gpu_types() {

@@ -91,11 +91,21 @@ alone tells you nothing. Look for `Batch job submission failed`.
 `--time` was too low, or absent. Absent is the dangerous case: you silently get the
 partition `DefaultTime`, which is **1 hour**.
 
-The ceiling is `min(partition MaxTime, QoS MaxWall)` — whichever is smaller. A QoS
-documented as 96 h still gets 24 h on a partition capped at 24 h.
+The ceiling is normally `min(partition MaxTime, QoS MaxWall)` — whichever is smaller, so a
+QoS documented as 96 h still gets 24 h on a partition capped at 24 h.
 
-For work that cannot fit, checkpoint and resubmit rather than hunting for a longer QoS.
-`job_cpu_long` (16 days, paygo) exists but expects checkpointing anyway.
+Unless the QoS carries the **`PartitionTimeLimit`** flag, in which case it may exceed the
+partition's limit and only its own `MaxWall` applies:
+
+```bash
+sacctmgr -nP show qos format=Name,MaxWall,Flags
+```
+
+This is why a long-running CPU QoS can be recommended for work beyond the partition's
+ceiling. Its own `MaxWall` is still enforced, so going past *that* is still rejected.
+
+For work that cannot fit either way, checkpoint and resubmit rather than hunting for a
+longer QoS — the long QoS expects checkpointing anyway.
 
 ### Job vanished and restarted from the beginning
 

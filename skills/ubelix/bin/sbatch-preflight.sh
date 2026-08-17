@@ -214,23 +214,16 @@ if [ -z "$TIME" ]; then
     fail "no --time" "Slurm defaults to the partition DefaultTime (1h) and kills the job there"
 else
     ts=$(slurm_time_secs "$TIME")
-    if [ "$ts" -eq 0 ]; then
+    if [ "$ts" = "-2" ]; then
+        fail "--time=$TIME is not a valid Slurm time" \
+             "use M | M:S | H:M:S | D-H | D-H:M | D-H:M:S"
+    elif [ "$ts" -eq 0 ]; then
         fail "--time=$TIME parses as zero" "use HH:MM:SS or D-HH:MM:SS"
     else
-        lim=-1; src=""
-        if [ -n "$PART" ]; then
-            pl=$(slurm_time_secs "$(part_field "$PART" MaxTime)")
-            [ "$pl" -ge 0 ] && { lim=$pl; src="partition $PART"; }
-        fi
-        if [ -n "$QOS" ]; then
-            ql=$(slurm_time_secs "$(qos_field "$QOS" 2)")
-            if [ "$ql" -ge 0 ] && { [ "$lim" -lt 0 ] || [ "$ql" -lt "$lim" ]; }; then
-                lim=$ql; src="qos $QOS"
-            fi
-        fi
+        lim=$(effective_time_limit "$PART" "$QOS")
         if [ "$lim" -ge 0 ] && [ "$ts" -gt "$lim" ]; then
-            fail "--time=$TIME exceeds the effective limit $(secs_to_human "$lim") (from $src)" \
-                 "effective limit = min(partition MaxTime, QoS MaxWall)"
+            fail "--time=$TIME exceeds the effective limit $(secs_to_human "$lim")" \
+                 "from $(effective_time_source "$PART" "$QOS")"
         else
             ok "--time=$TIME within $( [ "$lim" -ge 0 ] && secs_to_human "$lim" || echo unlimited )"
         fi
@@ -274,24 +267,6 @@ if [ -n "$GRES" ]; then
              "available: $(printf '%s' "$GPU_TYPES" | tr '\n' ' ')"
     fi
 
-    if [ -n "$QOS" ] && [ -n "$gtype" ]; then
-        cap=$(qos_gpu_cap "$QOS" "$gtype")
-        if [ -z "$cap" ]; then
-            ok "qos $QOS sets no per-user cap on $gtype"
-        elif [ "$cap" -eq 0 ]; then
-            fail "qos '$QOS' gives you 0 x $gtype" \
-                 "sbatch will reject this as QOSMaxGRESPerUser; pick another qos or gpu type"
-        elif [ "$gnum" -gt "$cap" ]; then
-            fail "--gres asks for $gnum x $gtype but qos '$QOS' caps you at $cap" \
-                 "sbatch will reject this as QOSMaxGRESPerUser"
-        else
-            ok "$gnum x $gtype within the qos cap of $cap"
-        fi
-        tot=$(qos_gpu_cap_total "$QOS")
-        if [ -n "$tot" ] && [ "$gnum" -gt "$tot" ]; then
-            fail "qos '$QOS' caps total GPUs per user at $tot" "requested $gnum"
-        fi
-    fi
 elif [ -n "$GPU_TYPES" ]; then
     if [ -n "$(g gpus)" ] || [ -n "$(g gpus-per-node)" ]; then
         warn "using --gpus rather than --gres" "--gres=gpu:<type>:<n> is what UBELIX documents"
@@ -318,45 +293,148 @@ else
     ok "memory requested (${MEM:-}${MPC:+$MPC/cpu})"
 fi
 
+# This cluster's submit filter rejects --mem without --nodes.
+if [ -n "$MEM" ] && [ -z "$(g nodes)" ]; then
+    fail "--mem is set but --nodes is not" \
+         "this cluster rejects that: 'You must request --nodes with --mem!'"
+fi
+
+# ------------------------------------------------- 6b. total QoS TRES caps
+#
+# QoS MaxTRESPU caps are PER USER and apply to TOTAL allocated resources, not per node.
+# --gres and --mem are per-node quantities, so they must be multiplied out first.
+
+NODES=$(g nodes);          NODES=${NODES:-1}
+NTASKS=$(g ntasks)
+NTPN=$(g ntasks-per-node)
+CPT=$(g cpus-per-task);    CPT=${CPT:-1}
+
+case "$NODES$NTASKS$NTPN$CPT" in
+    *[!0-9]*) TRES_OK=0 ;;                  # a range like --nodes=2-4, or unset weirdness
+    *)        TRES_OK=1 ;;
+esac
+
+if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
+    if   [ -n "$NTPN" ];   then TASKS=$(( NODES * NTPN ))
+    elif [ -n "$NTASKS" ]; then TASKS=$NTASKS
+    else                        TASKS=$NODES
+    fi
+    TOT_CPUS=$(( TASKS * CPT ))
+
+    TOT_MEM=-1
+    if   [ -n "$MEM" ]; then TOT_MEM=$(( $(mem_to_mb "$MEM") * NODES ))
+    elif [ -n "$MPC" ]; then TOT_MEM=$(( $(mem_to_mb "$MPC") * TOT_CPUS ))
+    fi
+
+    cap_cpu=$(qos_cap  "$QOS" cpu)
+    cap_mem=$(qos_cap  "$QOS" mem)
+    cap_node=$(qos_cap "$QOS" node)
+
+    if [ -n "$cap_cpu" ] && [ "$TOT_CPUS" -gt "$cap_cpu" ]; then
+        fail "$TOT_CPUS cpus requested but qos '$QOS' caps you at $cap_cpu" \
+             "Slurm rejects this as QOSMaxCpuPerUserLimit"
+    elif [ -n "$cap_cpu" ]; then
+        ok "$TOT_CPUS cpus within the qos cap of $cap_cpu"
+    fi
+
+    if [ -n "$cap_mem" ] && [ "$TOT_MEM" -ge 0 ]; then
+        cap_mem_mb=$(mem_to_mb "$cap_mem")
+        if [ "$TOT_MEM" -gt "$cap_mem_mb" ]; then
+            fail "${TOT_MEM}M total memory requested but qos '$QOS' caps you at $cap_mem" \
+                 "Slurm rejects this as QOSMaxMemoryPerUser"
+        else
+            ok "${TOT_MEM}M within the qos memory cap of $cap_mem"
+        fi
+    fi
+
+    if [ -n "$cap_node" ] && [ "$NODES" -gt "$cap_node" ]; then
+        fail "--nodes=$NODES but qos '$QOS' caps you at $cap_node node(s)" \
+             "Slurm rejects this as QOSMaxNodePerUserLimit"
+    fi
+
+    # GPUs: --gres is per node, so the total is gnum x NODES.
+    if [ -n "${gtype:-}" ] && [ -n "${gnum:-}" ]; then
+        TOT_GPU=$(( gnum * NODES ))
+        cap=$(qos_gpu_cap "$QOS" "$gtype")
+        if [ -z "$cap" ]; then
+            ok "qos $QOS sets no per-user cap on $gtype"
+        elif [ "$cap" -eq 0 ]; then
+            fail "qos '$QOS' gives you 0 x $gtype" \
+                 "Slurm rejects this as QOSMaxGRESPerUser; pick another qos or gpu type"
+        elif [ "$TOT_GPU" -gt "$cap" ]; then
+            fail "$TOT_GPU x $gtype requested ($gnum/node x $NODES nodes) but qos '$QOS' caps you at $cap" \
+                 "Slurm rejects this as QOSMaxGRESPerUser"
+        else
+            ok "$TOT_GPU x $gtype within the qos cap of $cap"
+        fi
+        tot=$(qos_gpu_cap_total "$QOS")
+        if [ -n "$tot" ] && [ "$TOT_GPU" -gt "$tot" ]; then
+            fail "qos '$QOS' caps total GPUs per user at $tot" "requested $TOT_GPU"
+        fi
+    fi
+
+    note "              (caps are per user and count your other running jobs too, which"
+    note "               this cannot see — passing here is necessary, not sufficient)"
+elif [ -n "$QOS" ]; then
+    warn "could not compute total resources, so QoS caps were NOT verified" \
+         "--nodes/--ntasks/--cpus-per-task must be plain integers for that check"
+fi
+
 # --------------------------------------------------------------- 7. log paths
 
-for k in output error; do
-    v=$(g "$k"); [ -n "$v" ] || continue
-    # Strip Slurm filename patterns before taking the dirname.
-    d=$(dirname -- "$(printf '%s' "$v" | sed 's/%[A-Za-z]/X/g')")
-    case "$d" in
-        .|/dev/*) continue ;;
-    esac
-    if [ -d "$d" ]; then
-        ok "--$k directory $d exists"
-    else
-        fail "--$k directory '$d' does not exist" \
-             "Slurm does not create it; the job dies immediately. mkdir -p $d"
-    fi
-done
+# (log paths are validated together with the working directory, above)
 
 # ------------------------------------------------- 7b. shared vs node-local
 
-# A job runs on some other node. Anything it reads or writes must live on a filesystem
-# that node can see. Submitting from /tmp is the classic version of this: Slurm reports
-# COMPLETED and the output silently goes nowhere.
-SDIR=$(cd -- "$(dirname -- "$SCRIPT")" && pwd)
-if [ "$(path_scope "$SDIR")" = local ]; then
-    fail "the script lives on a node-local filesystem ($SDIR)" \
-         "the compute node cannot see it; move it under /storage or /scratch/network/users/\$USER"
+# The batch script itself is transferred to the controller at submit time (man sbatch:
+# "sbatch exits immediately after the script is successfully transferred"), so where the
+# script FILE lives does not matter. What matters is the job's working directory, because
+# every relative path the job touches — including the default --output — resolves there on
+# the compute node.
+#
+# Working directory = --chdir if given, otherwise the directory sbatch is invoked from
+# (man sbatch: "Current working directory is the calling process working directory unless
+# the --chdir argument is passed"). Submitting from /tmp is the classic failure: Slurm
+# reports COMPLETED and the output silently goes nowhere.
+
+CHDIR=$(g chdir)
+if [ -n "$CHDIR" ]; then
+    case "$CHDIR" in /*) WDIR="$CHDIR" ;; *) WDIR="$PWD/$CHDIR" ;; esac
+    if [ ! -d "$WDIR" ]; then
+        fail "--chdir='$CHDIR' does not exist" "the job cannot start without it"
+    elif [ "$(path_scope "$WDIR")" = local ]; then
+        fail "--chdir='$CHDIR' is on node-local storage" \
+             "the compute node has a different one; use /storage or /scratch/network/users/\$USER"
+    else
+        ok "--chdir $CHDIR is on shared storage"
+    fi
 else
-    ok "script is on shared storage"
+    WDIR="$PWD"
+    if [ "$(path_scope "$WDIR")" = local ]; then
+        fail "you are submitting from node-local storage ($WDIR)" \
+             "relative paths resolve there ON THE COMPUTE NODE, where it is a different directory; cd to /storage or pass --chdir"
+    else
+        ok "working directory is on shared storage"
+    fi
 fi
 
+# Relative --output/--error resolve against the working directory, not the script's.
 for k in output error; do
     v=$(g "$k"); [ -n "$v" ] || continue
-    case "$v" in
-        /*) vd=$(dirname -- "$(printf '%s' "$v" | sed 's/%[A-Za-z]/X/g')") ;;
-        *)  vd="$SDIR" ;;                     # relative paths resolve against the submit dir
+    clean=$(printf '%s' "$v" | sed 's/%[A-Za-z]/X/g')
+    case "$clean" in
+        /*) vd=$(dirname -- "$clean") ;;
+        *)  vd=$(dirname -- "$WDIR/$clean") ;;
     esac
+    case "$vd" in /dev/*) continue ;; esac
     if [ "$(path_scope "$vd")" = local ]; then
-        fail "--$k writes to node-local storage ($vd)" \
+        fail "--$k resolves to node-local storage ($vd)" \
              "the log is lost and the job still reports COMPLETED"
+    elif [ ! -d "$vd" ]; then
+        fail "--$k directory '$vd' does not exist" \
+             "Slurm does not create it; the job dies immediately. mkdir -p $vd"
+    else
+        ok "--$k directory $vd is usable"
     fi
 done
 

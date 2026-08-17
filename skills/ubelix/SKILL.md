@@ -28,10 +28,12 @@ must be submitted, not run.
 
 These three are a matched triple. Pick in this order:
 
-**Account** — decides who pays.
+**Account** — decides who pays. Same policy as `AGENTS.md` rule 11: default to `gratis`
+while drafting, never submit on a billed account unasked, and state the account before
+submitting.
 
-- `gratis` — free tier, no billing. The default choice.
-- `paygo` — billed to a project; **requires `--wckey=<PROJECT>`**. Ask the user before using it.
+- `gratis` — free tier, no billing. The drafting default when the user holds it.
+- `paygo` — billed to a project; **requires `--wckey=<PROJECT>`**. Only on explicit request.
 - `invest` — for groups with a UBELIX investment; uses that group's own QoS.
 - `teaching` — only with a reservation.
 
@@ -59,16 +61,27 @@ Common working pairs:
 
 Two things that catch people:
 
-- **Effective wall time = min(partition MaxTime, QoS MaxWall).** A QoS documented at 96 h
-  still gets 24 h on a partition capped at 24 h.
+- **Effective wall time is usually min(partition MaxTime, QoS MaxWall)** — a QoS documented
+  at 96 h still gets 24 h on a partition capped at 24 h. The exception is a QoS flagged
+  `PartitionTimeLimit`, which may exceed the partition ceiling so that only its own
+  `MaxWall` binds. That is how the long-CPU QoS reaches past a shorter partition limit.
+  `sacctmgr -nP show qos format=Name,MaxWall,Flags` shows which carry it.
 - **Preemptable means requeued from the beginning**, not resumed. Either checkpoint, or
   choose a non-preemptable QoS, and set `--requeue`/`--no-requeue` deliberately.
 
 ## 3. Write the script
 
-Start from `templates/` — `cpu-job.sh`, `gpu-job.sh`, `array-job.sh`, `smoke-test.sh` —
-rather than from memory. They already carry the non-obvious parts: explicit `--mem`, log
-paths that exist, `OMP_NUM_THREADS` matched to the allocation, work directories on scratch.
+Start from a template in this skill rather than from memory — they already carry the
+non-obvious parts: explicit `--mem` and `--nodes`, log paths that exist,
+`OMP_NUM_THREADS` matched to the allocation, work directories on scratch.
+
+- [templates/cpu-job.sh](templates/cpu-job.sh)
+- [templates/gpu-job.sh](templates/gpu-job.sh)
+- [templates/array-job.sh](templates/array-job.sh)
+- [templates/smoke-test.sh](templates/smoke-test.sh)
+
+The commands below ship with this skill too, in [bin/](bin/). Use them from `PATH` if the
+guide is installed globally, otherwise call them from that directory.
 
 For GPU jobs specifically:
 
@@ -173,10 +186,10 @@ regenerates the shortcut table from their shell config.
 
 | File | Covers |
 |---|---|
-| `references/slurm.md` | directives, accounts/partitions/QoS model, arrays, dependencies, billing |
-| `references/storage.md` | home vs workspace vs scratch, quotas, the inode trap, moving data |
-| `references/software.md` | Lmod, Python environments, installing packages |
-| `references/containers.md` | Apptainer: running, binding, GPUs, building |
-| `references/ondemand.md` | the web UI, VS Code / Jupyter sessions, their limits |
-| `references/failures.md` | symptom → cause → fix |
-| `references/upstream.md` | where the authoritative documentation for each topic lives |
+| [references/slurm.md](references/slurm.md) | directives, accounts/partitions/QoS model, arrays, dependencies, billing |
+| [references/storage.md](references/storage.md) | home vs workspace vs scratch, quotas, the inode trap, moving data |
+| [references/software.md](references/software.md) | Lmod, Python environments, installing packages |
+| [references/containers.md](references/containers.md) | Apptainer: running, binding, GPUs, building |
+| [references/ondemand.md](references/ondemand.md) | the web UI, VS Code / Jupyter sessions, their limits |
+| [references/failures.md](references/failures.md) | symptom → cause → fix |
+| [references/upstream.md](references/upstream.md) | where the authoritative documentation for each topic lives |

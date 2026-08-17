@@ -29,8 +29,9 @@ cd ~/ubelix-agent-guide
 ./install.sh              # add --dsl if you are in the Data Science Lab
 ```
 
-That symlinks two commands into `~/.local/bin`, installs the `ubelix` skill for Claude
-Code, and adds a marked block to `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`. Existing
+That symlinks the four commands into `~/.local/bin`, installs the `ubelix` skill into
+`~/.claude/skills/` — read by both Claude Code and GitHub Copilot — and adds a marked
+block to `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`. Existing
 files are backed up, edits are confined to the marked block, and `./install.sh --uninstall`
 removes exactly what was added. `--dry-run` shows you first.
 
@@ -40,8 +41,15 @@ For a single repository instead:
 ./install.sh --project /path/to/repo
 ```
 
-which writes `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md` there, so
-collaborators get the rules whether they use Claude, Codex or Copilot.
+which merges the rules into `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md`
+inside a marked block — existing content in those files is preserved and backed up — and
+copies the skill, with its templates and commands, to `.claude/skills/ubelix/`. Commit all
+four and collaborators get a working setup without cloning this repo.
+
+Project mode does **not** copy your personal preferences file; that is deliberate, since it
+is yours and not the project's. `--uninstall` only reverses a global install — to undo a
+project install, delete the marked block from the three files and drop
+`.claude/skills/ubelix/`.
 
 ## Using it
 
@@ -75,9 +83,10 @@ Then open Claude Code and ask for a job as usual. That is the whole onboarding.
 ### What it does not do
 
 - It does not stop you writing job scripts by hand — run `sbatch-preflight.sh` yourself.
-- The `ubelix` skill is Claude Code only, and loads when a request looks like cluster work.
-  Codex and Copilot get `AGENTS.md` and the four commands, but not the reference files —
-  point them at `skills/ubelix/references/` explicitly when you need that depth.
+- The skill loads when a request looks like cluster work, not on every prompt. Claude Code
+  and GitHub Copilot both read Agent Skills from `~/.claude/skills/`; Codex does not, so it
+  gets `AGENTS.md` and the four commands but not the reference files — point it at
+  `skills/ubelix/references/` explicitly when you need that depth.
 - The numbers it quotes come from the cluster at run time, so they are current. The prose
   is only as current as the last person who fixed it.
 
@@ -136,9 +145,11 @@ account, uv vs conda, where your data lives); what tools you actually have is de
 
 It also seeds your shell aliases and functions, via `ubelix-shortcuts.sh --hpc`, marked
 **interactive-only** — a batch job never sources `.bashrc`, so an agent must understand
-`sqm` when you say it while writing the full `squeue` line into the job script. All three
-tools pick the file up: Claude imports it, `install.sh` inlines it for Codex, and
-`--project` writes it into a repo for Copilot.
+`sqm` when you say it while writing the full `squeue` line into the job script.
+
+A global install wires it into both tools that support imports: Claude Code reads it via
+`@`-import from `~/.claude/CLAUDE.md`, and `install.sh` inlines it into `~/.codex/AGENTS.md`
+for Codex. It is personal, so project installs deliberately leave it out.
 
 ## Layout
 
@@ -146,14 +157,15 @@ tools pick the file up: Claude imports it, `install.sh` inlines it for Codex, an
 AGENTS.md                       always-on rules — read by every tool, every turn
 CLAUDE.md                       imports AGENTS.md, points at the skill
 .github/copilot-instructions.md same content, where Copilot looks
-bin/ubelix-facts.sh             live cluster state
-bin/sbatch-preflight.sh         validate a job script before submitting
-bin/ubelix-cleanup.sh           $HOME quota: what is eating it, how to move it off
-bin/ubelix-shortcuts.sh         your shell aliases/functions -> preferences table
-templates/                      cpu-job.sh, gpu-job.sh, array-job.sh, smoke-test.sh
-templates/preferences.md        seed for ~/.config/ubelix-agent/preferences.md
-skills/ubelix/                  the on-demand guide (Claude Code skill)
+skills/ubelix/                  the skill — self-contained, so copying this one
+                                directory gives an agent everything it needs
   SKILL.md                      the procedure: orient → choose → write → validate → submit
+  bin/ubelix-facts.sh           live cluster state
+  bin/sbatch-preflight.sh       validate a job script before submitting
+  bin/ubelix-cleanup.sh         $HOME quota: what is eating it, how to fix it
+  bin/ubelix-shortcuts.sh       your shell aliases → preferences table
+  templates/*.sh                cpu, gpu, array and smoke-test job scripts
+  templates/preferences.md      seed for ~/.config/ubelix-agent/preferences.md
   references/slurm.md           accounts/partitions/QoS, arrays, dependencies, billing
   references/storage.md         home vs workspace vs scratch, quotas, the inode trap
   references/software.md        Lmod, Python environments
@@ -162,8 +174,13 @@ skills/ubelix/                  the on-demand guide (Claude Code skill)
   references/failures.md        symptom → cause → fix
   references/upstream.md        where the official docs for each topic live
 skills/ubelix-dsl/              optional: Data Science Lab conventions
+bin/, templates/                symlinks into the skill, for convenience at the repo root
+tests/run-tests.sh              unit tests for the parsers
 install.sh
 ```
+
+The skill being self-contained is what makes `--project` work: one `cp -R` and a colleague
+has the commands, templates and references without cloning this repo.
 
 The split matters for context cost. `AGENTS.md` is short because every tool reads it on
 every turn. The reference files are long because they are only loaded when relevant.

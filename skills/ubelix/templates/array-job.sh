@@ -21,7 +21,7 @@
 # %A is the array job id, %a the task index — use both or the tasks overwrite each other.
 # The %10 suffix caps concurrent tasks. Without it you can flood the queue and tank your
 # fair-share priority for everything else you run.
-# MaxArraySize on this cluster is 20000; check with: scontrol show config | grep MaxArray
+# Check the array size ceiling: scontrol show config | grep MaxArraySize
 
 set -euo pipefail
 

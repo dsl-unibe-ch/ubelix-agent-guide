@@ -24,8 +24,9 @@ sqos                                                         # the caps themselv
 
 ### Free vs billed
 
-`gratis` costs nothing and is the default assumption. `paygo` bills a project and needs
-`--wckey=<PROJECT>`. Do not submit on `paygo` without the user saying so.
+`gratis` costs nothing and is what to draft against when the user holds it. `paygo` bills a
+project and needs `--wckey=<PROJECT>`; never submit on it unless the user asked. State the
+account before any real submission, and ask first only when it is billed or ambiguous.
 
 `gpu-invest` with `job_gpu_preemptable` is the interesting case: it is **free**, and it
 gets you onto the same H100/RTX4090 nodes as the billed `gpu` partition, by using investor
@@ -46,11 +47,23 @@ Set `--requeue` or `--no-requeue` explicitly so the behaviour is a decision, not
 ## Wall time
 
 ```
-effective limit = min(partition MaxTime, QoS MaxWall)
+effective limit = min(partition MaxTime, QoS MaxWall)      … usually
+                = QoS MaxWall                              … if the QoS is flagged PartitionTimeLimit
 ```
 
-Whichever is smaller wins. This is why a QoS documented as 96 h delivers 24 h on a
-partition capped at 24 h. `sbatch-preflight.sh` computes the effective limit for you.
+Normally whichever is smaller wins, which is why a QoS documented as 96 h delivers 24 h on
+a partition capped at 24 h.
+
+The exception matters: a QoS carrying the **`PartitionTimeLimit`** flag is allowed to
+exceed the partition's `MaxTime`, and only its own `MaxWall` binds. That is precisely how
+the long-running CPU QoS gets past a shorter partition ceiling — without it, the advice to
+use it for multi-day work would be impossible to follow.
+
+```bash
+sacctmgr -nP show qos format=Name,MaxWall,Flags     # which QoS carry the flag
+```
+
+`sbatch-preflight.sh` reads the flag from live state and computes the ceiling accordingly.
 
 Never omit `--time`. The fallback is the partition `DefaultTime` — one hour — and the job
 is killed there with `DUE TO TIME LIMIT`.
