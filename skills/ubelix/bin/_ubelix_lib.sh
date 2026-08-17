@@ -147,7 +147,10 @@ mem_to_mb() {
         if (v == "") { print -1; exit }
         gsub(/^[ \t]+|[ \t]+$/, "", v)
         if (v !~ /^[0-9]+([KkMmGgTt][Bb]?)?$/) { print -2; exit }
-        if (v ~ /^0+$/) { print -3; exit }
+        # Any zero value means all-node memory, whatever unit it carries: Slurm treats
+        # 0, 00, 0M, 0G and 0GB identically.
+        num = v; sub(/[KkMmGgTt][Bb]?$/, "", num)
+        if (num + 0 == 0) { print -3; exit }
         u = toupper(substr(v, length(v), 1))
         if (u == "B") u = toupper(substr(v, length(v) - 1, 1))
         n = v + 0
@@ -274,6 +277,18 @@ partition_gpu_per_node() {
 partition_min_cpus() {
     cached "cpus_$1" sinfo -h -p "$1" -O "CPUs:10" |
         awk '{ c = $1+0; if (c > 0 && (m == 0 || c < m)) m = c } END { print m+0 }'
+}
+
+# Smallest real memory (MB) among a partition's nodes. 0 when it cannot be determined.
+#
+# Used as a lower bound for what "--mem=0" (all memory on each node) actually costs.
+# -N makes sinfo report one line per node, so heterogeneous partitions give real values
+# rather than a summarised "983040+".
+partition_min_mem() {
+    cached "mem_$1" sinfo -h -N -p "$1" -O "Memory:16" |
+        awk '{ gsub(/[^0-9]/, "", $1); m = $1+0
+               if (m > 0 && (min == 0 || m < min)) min = m }
+             END { print min+0 }'
 }
 
 # ---------------------------------------------------------------- filesystems

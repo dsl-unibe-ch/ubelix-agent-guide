@@ -351,6 +351,33 @@ for _f in "nodes=$NODES" "ntasks=$NTASKS" "ntasks-per-node=$NTPN" "cpus-per-task
 done
 [ "$RANGE" = 1 ] && ok "--nodes is a range; exact totals cannot be computed"
 
+# --mem=0 asks for every byte on each allocated node. Against a QoS with a memory cap that
+# is almost always a rejection, so it must be proven to fit rather than skipped. Slurm
+# treats 0, 00, 0M, 0G and 0GB identically here.
+if [ "$MEM_ALL" = 1 ] && [ -n "$QOS" ]; then
+    _cap=$(qos_cap "$QOS" mem)
+    if [ -z "$_cap" ]; then
+        ok "--mem=0 (all node memory); qos $QOS sets no memory cap"
+    else
+        _capmb=$(mem_to_mb "$_cap")
+        _minnode=0
+        [ -n "$PART" ] && _minnode=$(partition_min_mem "$PART")
+        if [ "$TRES_OK" != 1 ] || [ "${_minnode:-0}" -le 0 ] || [ "$_capmb" -lt 0 ]; then
+            # Cannot bound it — fail rather than exit 0 on an unproven request.
+            fail "--mem=0 takes all memory on each node, and qos '$QOS' caps you at $_cap" \
+                 "cannot prove it fits (node memory or node count unknown); request an explicit --mem"
+        else
+            _lb=$(( _minnode * NODES ))
+            if [ "$_lb" -gt "$_capmb" ]; then
+                fail "--mem=0 takes at least ${_lb}M (smallest $PART node is ${_minnode}M, x$NODES) but qos '$QOS' caps you at $_cap" \
+                     "Slurm rejects this as QOSMaxMemoryPerUser; request an explicit --mem"
+            else
+                ok "--mem=0 lower bound ${_lb}M is within the qos cap of $_cap"
+            fi
+        fi
+    fi
+fi
+
 if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
     if   [ -n "$NTPN" ];   then TASKS=$(( NODES * NTPN ))
     elif [ -n "$NTASKS" ]; then TASKS=$NTASKS
