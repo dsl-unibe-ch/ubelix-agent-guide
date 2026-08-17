@@ -59,7 +59,7 @@ acct_args() {
     a=$(accounts_for_qos "$q" | head -n1)
     [ -n "$a" ] || return 1
     if [ "$a" = paygo ]; then
-        local w; w=$(swckeys 2>/dev/null | head -n1)
+        local w; w=$(swckeys 2>/dev/null | grep -vx noop | head -n1)
         [ -n "$w" ] || return 1
         printf -- '--account=paygo --wckey=%s' "$w"; return 0
     fi
@@ -99,7 +99,7 @@ else
 fi
 
 echo "PartitionTimeLimit lets a QoS exceed the partition ceiling"
-WCKEY=$(swckeys 2>/dev/null | head -n1)
+WCKEY=$(swckeys 2>/dev/null | grep -vx noop | head -n1)
 if have_acct paygo && [ -n "$WCKEY" ] && have_qos job_cpu_long; then
     part_max=$(slurm_time_secs "$(part_field epyc2 MaxTime)")
     over=$(( part_max / 86400 + 1 ))
@@ -194,6 +194,67 @@ if [ -n "$uncapped" ]; then
     fi
 else
     skip "--mem=0 without a cap" "no reachable QoS lacks a memory cap"
+fi
+
+echo "MaxTRESRunMinsPU budgets resource x TIME, not just size"
+# Find a QoS with a run-minutes budget and build a request that is inside every size cap
+# but breaches the budget purely by being long.
+# The memory figure must breach the budget at full wall time yet still FIT ON A NODE —
+# otherwise the short-walltime control case gets rejected on node capacity instead, and
+# agrees for the wrong reason. A QoS with a very large budget yields an impossible figure,
+# so keep looking until one produces a usable number.
+rmq=""; RM_GB=0
+for q in $(user_qos); do
+    rm_mem=$(qos_runmins "$q" mem); [ -n "$rm_mem" ] || continue
+    for p in epyc2 bdw; do
+        partition_exists "$p" || continue
+        printf '%s\n' "$(part_field "$p" AllowQos)" | tr ',' '\n' | grep -qx "$q" || continue
+        lim=$(effective_time_limit "$p" "$q"); [ "$lim" -gt 0 ] || continue
+        mins=$(( lim / 60 )); [ "$mins" -gt 0 ] || continue
+        gb=$(( $(mem_to_mb "$rm_mem") / mins / 1024 * 2 + 1 ))
+        nodegb=$(( $(partition_max_mem "$p") / 1024 ))
+        [ "$gb" -gt 0 ] && [ "$gb" -le "$nodegb" ] || continue
+        rmq="$q $p $lim"; RM_GB=$gb; break 2
+    done
+done
+if [ -n "$rmq" ]; then
+    # shellcheck disable=SC2086
+    set -- $rmq; q=$1; p=$2; lim=$3
+    if AA=$(acct_args "$q"); then
+        # shellcheck disable=SC2086
+        check "memory x full walltime over the budget" $AA --partition="$p" --qos="$q" \
+            --time="$(secs_to_human "$lim")" --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=${RM_GB}G
+        # Identical memory, short job: the budget is resource x TIME, so this must pass.
+        # shellcheck disable=SC2086
+        check "same memory, short walltime" $AA --partition="$p" --qos="$q" \
+            --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=${RM_GB}G
+    else
+        skip "run-minutes budget" "no usable account grants $q"
+    fi
+else
+    skip "run-minutes budget" "no QoS budget yields a node-feasible test size"
+fi
+
+echo "an ask no single node can hold must fail, not warn"
+if have_qos job_gratis; then
+    maxc=$(partition_max_cpus epyc2); maxm=$(partition_max_mem epyc2)
+    # Keep --time short so the run-minutes budget does not bind and mask the node check.
+    [ "$maxc" -gt 0 ] && check "cpus beyond the largest node" \
+        --account=gratis --partition=epyc2 --qos=job_gratis --time=00:05:00 \
+        --nodes=1 --ntasks=1 --cpus-per-task=$(( maxc + 1 )) --mem=1G
+    [ "$maxm" -gt 0 ] && check "memory beyond the largest node" \
+        --account=gratis --partition=epyc2 --qos=job_gratis --time=00:05:00 \
+        --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=$(( maxm + 1024 ))M
+else
+    skip "node-config limits" "no job_gratis"
+fi
+
+echo "a comma-separated partition list is legal"
+if have_qos job_gratis && partition_exists bdw; then
+    check "--partition=epyc2,bdw" --account=gratis --partition=epyc2,bdw --qos=job_gratis \
+        --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G
+else
+    skip "partition list" "needs job_gratis and bdw"
 fi
 
 echo "malformed resource counts must be rejected, valid ranges must not"

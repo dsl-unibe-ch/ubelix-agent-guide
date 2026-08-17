@@ -177,6 +177,8 @@ skills/ubelix/                  the skill — self-contained, so copying this on
 skills/ubelix-dsl/              optional: Data Science Lab conventions
 bin/, templates/                symlinks into the skill, for convenience at the repo root
 tests/run-tests.sh              unit tests for the parsers
+tests/install-tests.sh          installer must not destroy existing files
+tests/live-tests.sh             preflight vs `sbatch --test-only`, must agree
 install.sh
 ```
 

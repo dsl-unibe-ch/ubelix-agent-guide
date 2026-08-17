@@ -98,6 +98,13 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
         printf 'time left      %s\n' "$(secs_to_human $(( left > 0 ? left : 0 )))"
     fi
     note 'You are inside a Slurm allocation, NOT on a submit node. It has its own wall clock.'
+elif [ "$(node_role)" = compute ]; then
+    # Hostname says compute node, but no SLURM_JOB_ID reached this shell. Common inside a
+    # code-tunnel or a nested shell that did not inherit the job environment. Telling the
+    # user they are on a submit node here would be simply wrong.
+    note 'On a compute node, but this shell has no SLURM_JOB_* environment — probably a'
+    note 'tunnel or nested shell. You are inside somebody'"'"'s allocation; find it with'
+    note '`squeue --me` before assuming resources are free.'
 else
     note 'No SLURM_JOB_ID: you are on a submit node. Do not run compute here — submit it.'
 fi
@@ -117,6 +124,20 @@ for q in $(user_qos); do
     printf '%-22s %-12s %s\n' "$q" "$wall" "$caps"
 done
 note 'A cap of 0 means that GPU type is unavailable to you under that QoS.'
+
+section "QOS RESOURCE x TIME BUDGETS  (MaxTRESRunMinsPU)"
+printf '%-22s %s\n' 'QOS' 'BUDGET'
+_any=0
+for q in $(user_qos); do
+    rm=$(qos_field "$q" 9)
+    [ -n "$rm" ] || continue
+    printf '%-22s %s\n' "$q" "$(printf '%s' "$rm" | tr ',' ' ')"
+    _any=1
+done
+[ "$_any" = 1 ] || printf '%s\n' '(none of your QoS set one)'
+note 'These budget resource MULTIPLIED BY time across your running jobs, so a request can'
+note 'sit inside every cap above and still be rejected purely for being long. Divide the'
+note 'budget by your --time in minutes to get the most you may ask for.'
 
 # ------------------------------------------------------------------ partitions
 

@@ -40,7 +40,7 @@ submitting.
 **Partition** — decides which hardware.
 
 - `epyc2` (cluster default) — general CPU work.
-- `bdw` — older Intel CPU nodes, whole nodes.
+- `bdw` — older, smaller Intel CPU nodes. Often free when `epyc2` is busy.
 - `gpu` — GPU nodes, billed or free-tier.
 - `gpu-invest` — the same physical GPU nodes, reached through *idle investor capacity*.
   Free, but **preemptable**.
@@ -59,13 +59,18 @@ Common working pairs:
 | 20-minute test | `gratis` / `epyc2` or `gpu` / `job_debug` |
 | Longer than 4 days of CPU | `paygo` / `epyc2` / `job_cpu_long` |
 
-Two things that catch people:
+Three things that catch people:
 
 - **Effective wall time is usually min(partition MaxTime, QoS MaxWall)** — a QoS documented
   at 96 h still gets 24 h on a partition capped at 24 h. The exception is a QoS flagged
   `PartitionTimeLimit`, which may exceed the partition ceiling so that only its own
   `MaxWall` binds. That is how the long-CPU QoS reaches past a shorter partition limit.
   `sacctmgr -nP show qos format=Name,MaxWall,Flags` shows which carry it.
+
+- **There is a second budget on resource × time**, `MaxTRESRunMinsPU`, and it is the
+  limit ordinary requests hit most often. Being inside every size cap is not enough: a
+  modest memory ask for the full partition wall time can still be rejected. Check it with
+  `ubelix-facts.sh` and divide the budget by your `--time` in minutes.
 - **Preemptable means requeued from the beginning**, not resumed. Either checkpoint, or
   choose a non-preemptable QoS, and set `--requeue`/`--no-requeue` deliberately.
 

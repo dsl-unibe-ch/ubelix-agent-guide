@@ -21,6 +21,25 @@ scripts because nothing complains until submit time.
 sinfo -o '%P' | sort -u        # the real names
 ```
 
+### `Job violates accounting/QOS policy` on a request that looks well within every cap
+**[preflight]**
+
+`Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)` is
+the same message for several different limits. Before assuming it is a size cap, check the
+**resource × time** budget:
+
+```bash
+sacctmgr -nP show qos format=Name,MaxTRESPU,MaxTRESRunMinsPU
+ubelix-facts.sh            # prints both, per QoS you hold
+```
+
+`MaxTRESRunMinsPU` budgets CPU-minutes and MB-minutes across your running jobs. A request
+can be inside every instantaneous cap and still be rejected purely for being *long*: on
+the free CPU tier, asking for a modest amount of memory for the partition's full wall time
+breaches it easily. Divide the budget by your `--time` in minutes to get the ceiling.
+
+Fix by shortening `--time`, asking for less, or splitting into checkpointed chunks.
+
 ### `Batch job submission failed: Job violates accounting/QOS policy` + `QOSMaxGRESPerUser`
 **[preflight]**
 

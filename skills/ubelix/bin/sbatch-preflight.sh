@@ -149,15 +149,28 @@ if [ -z "$PART" ]; then
     PART=${PART:-epyc2}
     warn "no --partition, defaulting to '$PART'" "state it explicitly"
 fi
-if partition_exists "$PART"; then
-    ok "partition $PART exists"
-else
-    # shellcheck disable=SC2046
-    fail "partition '$PART' does not exist" \
-         "$(s=$(nearest "$PART" $(all_partitions)); [ -n "$s" ] && echo "did you mean '$s'?" \
-            || echo "see: sinfo -o '%P'")"
-    PART=""
-fi
+# --partition accepts a comma-separated list; Slurm places the job in whichever member
+# can run it soonest. Validate each name, then reason about the first that exists —
+# limits differ per partition, so a list makes exact prediction impossible.
+PART_LIST=$PART
+PART=""
+_bad=0
+for _p in $(printf '%s' "$PART_LIST" | tr ',' ' '); do
+    if partition_exists "$_p"; then
+        [ -n "$PART" ] || PART="$_p"
+        ok "partition $_p exists"
+    else
+        # shellcheck disable=SC2046
+        fail "partition '$_p' does not exist" \
+             "$(s=$(nearest "$_p" $(all_partitions)); [ -n "$s" ] && echo "did you mean '$s'?" \
+                || echo "see: sinfo -o '%P'")"
+        _bad=1
+    fi
+done
+case "$PART_LIST" in
+    *,*) [ "$_bad" = 0 ] && warn "--partition lists several partitions" \
+             "limits below are checked against '$PART' only; the others may differ" ;;
+esac
 
 # --------------------------------------------------------------------- 2. qos
 
@@ -442,6 +455,40 @@ if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
         fi
     fi
 
+    # MaxTRESRunMinsPU budgets resource x TIME, so a request can sit inside every
+    # instantaneous cap and still be rejected for being long. This is the most common
+    # rejection on the free CPU tier, and it used to pass as "clean".
+    _tmin=-1
+    if [ -n "$TIME" ]; then
+        _ts=$(slurm_time_secs "$TIME")
+        [ "$_ts" -gt 0 ] && _tmin=$(( _ts / 60 ))
+    fi
+    if [ "$_tmin" -gt 0 ]; then
+        rm_cpu=$(qos_runmins "$QOS" cpu)
+        if [ -n "$rm_cpu" ]; then
+            used=$(( TOT_CPUS * _tmin ))
+            if [ "$used" -gt "$rm_cpu" ]; then
+                fail "$TOT_CPUS cpus x ${_tmin} min = ${used} cpu-minutes, over qos '$QOS' budget of $rm_cpu" \
+                     "MaxTRESRunMinsPU limits resource x time; shorten --time or ask for fewer cpus"
+            else
+                ok "${used} cpu-minutes within the qos budget of $rm_cpu"
+            fi
+        fi
+        rm_mem=$(qos_runmins "$QOS" mem)
+        if [ -n "$rm_mem" ] && [ "$TOT_MEM" -ge 0 ]; then
+            rm_mem_mb=$(mem_to_mb "$rm_mem")
+            if [ "$rm_mem_mb" -gt 0 ]; then
+                used=$(( TOT_MEM * _tmin ))
+                if [ "$used" -gt "$rm_mem_mb" ]; then
+                    fail "${TOT_MEM}M x ${_tmin} min = ${used} MB-minutes, over qos '$QOS' budget of $rm_mem" \
+                         "MaxTRESRunMinsPU limits memory x time; shorten --time or ask for less memory"
+                else
+                    ok "${used} MB-minutes within the qos budget of $rm_mem"
+                fi
+            fi
+        fi
+    fi
+
     note "              (caps are per user and count your other running jobs too, which"
     note "               this cannot see — passing here is necessary, not sufficient)"
 elif [ -n "$QOS" ]; then
@@ -509,15 +556,33 @@ done
 
 # ------------------------------------------------------------------- 8. shape
 
+# Exceeding the SMALLEST node just narrows where the job can land. Exceeding the LARGEST
+# means no node can hold it at all, and Slurm rejects with "Requested node configuration
+# is not available" — a failure, not a warning.
 CPT=$(g cpus-per-task)
 case "$CPT" in *[!0-9]*) CPT="" ;; esac      # already reported above; do not compare it
 if [ -n "$CPT" ] && [ -n "$PART" ]; then
-    minc=$(partition_min_cpus "$PART")
-    if [ "$minc" -gt 0 ] && [ "$CPT" -gt "$minc" ]; then
+    minc=$(partition_min_cpus "$PART"); maxc=$(partition_max_cpus "$PART")
+    if [ "$maxc" -gt 0 ] && [ "$CPT" -gt "$maxc" ]; then
+        fail "--cpus-per-task=$CPT but the largest node in '$PART' has $maxc cpus" \
+             "no node can satisfy this: Requested node configuration is not available"
+    elif [ "$minc" -gt 0 ] && [ "$CPT" -gt "$minc" ]; then
         warn "--cpus-per-task=$CPT exceeds the smallest node in '$PART' ($minc cpus)" \
              "the job can only land on the larger nodes, so it queues longer"
     else
         ok "--cpus-per-task=$CPT fits"
+    fi
+fi
+
+# Same for memory: --mem is per node, so it must fit on one node.
+if [ "$MEM_MB" -ge 0 ] && [ -n "$PART" ]; then
+    maxm=$(partition_max_mem "$PART"); minm=$(partition_min_mem "$PART")
+    if [ "$maxm" -gt 0 ] && [ "$MEM_MB" -gt "$maxm" ]; then
+        fail "--mem=$MEM asks ${MEM_MB}M per node but the largest node in '$PART' has ${maxm}M" \
+             "no node can satisfy this: Requested node configuration is not available"
+    elif [ "$minm" -gt 0 ] && [ "$MEM_MB" -gt "$minm" ]; then
+        warn "--mem=$MEM exceeds the smallest node in '$PART' (${minm}M)" \
+             "the job can only land on the larger nodes, so it queues longer"
     fi
 fi
 

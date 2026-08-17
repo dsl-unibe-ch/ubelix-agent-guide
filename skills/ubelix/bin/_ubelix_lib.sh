@@ -54,10 +54,12 @@ all_partitions() {
     part_lines | sed -n 's/^PartitionName=\([^ ]*\).*/\1/p'
 }
 
-# QoS table: Name|MaxWall|MaxTRESPU|MaxJobsPU|MaxSubmitPU|GrpTRES|Priority|Flags
+# QoS table:
+#   1 Name | 2 MaxWall | 3 MaxTRESPU | 4 MaxJobsPU | 5 MaxSubmitPU
+#   6 GrpTRES | 7 Priority | 8 Flags | 9 MaxTRESRunMinsPU
 qos_lines() {
     cached qos sacctmgr -nP show qos \
-        format=Name,MaxWall,MaxTRESPU,MaxJobsPU,MaxSubmitPU,GrpTRES,Priority,Flags
+        format=Name,MaxWall,MaxTRESPU,MaxJobsPU,MaxSubmitPU,GrpTRES,Priority,Flags,MaxTRESRunMinsPU
 }
 
 # qos_field <qos> <1-based column index>
@@ -180,8 +182,9 @@ mem_why() {
 #     gpu:<type>:<count>  -> count as given   (accepted, count must be a positive integer)
 #
 # There is no special case for an untyped "gpu:<n>": it parses as type "<n>" with count 1,
-# and the caller's "does this type exist on the partition" check then rejects it — which is
-# exactly what Slurm does on a cluster whose GPUs are all typed.
+# and the caller's "does this type exist on the partition" check then rejects it. Slurm
+# reaches the same verdict by a different route — a submit filter demanding an explicit
+# GPU type — so the outcome agrees even though the reasoning differs.
 gres_gpu_parse() {
     printf '%s' "$1" | awk -F: '
         BEGIN { ok = 0 }
@@ -260,6 +263,12 @@ qos_grp()  { tres_cap "$(qos_field "$1" 6)" "$2"; }
 qos_gpu_cap()       { qos_cap "$1" "gres/gpu:$2"; }
 qos_gpu_cap_total() { qos_cap "$1" "gres/gpu"; }
 
+# MaxTRESRunMinsPU (col 9) budgets resource x TIME across a user's running jobs, so a
+# request can sit inside every instantaneous cap and still be rejected purely for being
+# long. On this cluster the free CPU QoS carries one, which makes it the single most
+# likely rejection an ordinary user meets.
+qos_runmins() { tres_cap "$(qos_field "$1" 9)" "$2"; }
+
 # GPU types present on a partition, from its TRES= field.
 partition_gpu_types() {
     part_field "$1" TRES | tr ',' '\n' |
@@ -273,9 +282,11 @@ partition_gpu_per_node() {
         awk -F: -v t="$2" '$1 == "gpu" && $2 == t && $3+0 > m { m = $3+0 } END { print m+0 }'
 }
 
-# Smallest CPU count among a partition's nodes.
+# Smallest CPU count among a partition's nodes. -N so heterogeneous partitions report
+# real per-node values rather than a summarised "128+"; the cache key must match
+# partition_max_cpus, which runs the same command.
 partition_min_cpus() {
-    cached "cpus_$1" sinfo -h -p "$1" -O "CPUs:10" |
+    cached "cpusN_$1" sinfo -h -N -p "$1" -O "CPUs:10" |
         awk '{ c = $1+0; if (c > 0 && (m == 0 || c < m)) m = c } END { print m+0 }'
 }
 
@@ -289,6 +300,19 @@ partition_min_mem() {
         awk '{ gsub(/[^0-9]/, "", $1); m = $1+0
                if (m > 0 && (min == 0 || m < min)) min = m }
              END { print min+0 }'
+}
+
+# Largest node in a partition. An ask beyond this cannot be placed on ANY node, which
+# Slurm reports as "Requested node configuration is not available" — a hard failure, not
+# the "you will queue longer" situation that exceeding the SMALLEST node describes.
+partition_max_cpus() {
+    cached "cpusN_$1" sinfo -h -N -p "$1" -O "CPUs:10" |
+        awk '{ c = $1+0; if (c > m) m = c } END { print m+0 }'
+}
+
+partition_max_mem() {
+    cached "mem_$1" sinfo -h -N -p "$1" -O "Memory:16" |
+        awk '{ gsub(/[^0-9]/, "", $1); c = $1+0; if (c > m) m = c } END { print m+0 }'
 }
 
 # ---------------------------------------------------------------- filesystems
