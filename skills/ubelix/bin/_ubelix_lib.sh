@@ -133,18 +133,67 @@ secs_to_human() {
     }'
 }
 
-# Memory string (512, 4G, 8000M, 2T) -> MB.
+# Memory string -> MB.  -1 = unset.  -2 = malformed.  -3 = the special "0".
+#
+# Grammar accepted by the installed Slurm, probed with `sbatch --test-only`:
+#     <integer>[KMGT][B]      case-insensitive, optional trailing B
+# Rejected: decimals (4.5G), unknown units (4X), "iB" forms (4GiB), trailing junk (4G5),
+# negatives, and anything non-numeric.
+#
+# "0" is NOT zero megabytes — Slurm defines --mem=0 as all the memory on each node — so it
+# gets its own return value rather than being compared against a cap as if it were nothing.
 mem_to_mb() {
     awk -v v="$1" 'BEGIN {
         if (v == "") { print -1; exit }
+        gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (v !~ /^[0-9]+([KkMmGgTt][Bb]?)?$/) { print -2; exit }
+        if (v ~ /^0+$/) { print -3; exit }
         u = toupper(substr(v, length(v), 1))
+        if (u == "B") u = toupper(substr(v, length(v) - 1, 1))
         n = v + 0
-        if (u == "K")      print int(n/1024)
-        else if (u == "M") print int(n)
-        else if (u == "G") print int(n*1024)
-        else if (u == "T") print int(n*1024*1024)
-        else               print int(n)   # bare number = MB
+        if      (u == "K") print int(n/1024)
+        else if (u == "G") print n*1024
+        else if (u == "T") print n*1024*1024
+        else               print n          # M, or a bare number, is already MB
     }'
+}
+
+# Human-readable explanation for a mem_to_mb sentinel, for error messages.
+mem_why() {
+    case "$1" in
+        -2) echo "not a valid Slurm memory value (use <int>[K|M|G|T][B], e.g. 8G or 8GB)" ;;
+        -3) echo "--mem=0 means ALL memory on the node, not none" ;;
+        *)  echo "" ;;
+    esac
+}
+
+# ------------------------------------------------------------------ gres parsing
+#
+# Parses a GPU GRES request. Echoes "<type>\t<count>", or "\t" with a reason on stderr
+# suppressed — callers check the exit status.
+#
+# Forms, verified against `sbatch --test-only`:
+#     gpu:<type>          -> count 1          (accepted)
+#     gpu:<type>:<count>  -> count as given   (accepted, count must be a positive integer)
+#
+# There is no special case for an untyped "gpu:<n>": it parses as type "<n>" with count 1,
+# and the caller's "does this type exist on the partition" check then rejects it — which is
+# exactly what Slurm does on a cluster whose GPUs are all typed.
+gres_gpu_parse() {
+    printf '%s' "$1" | awk -F: '
+        BEGIN { ok = 0 }
+        {
+            if ($1 != "gpu") exit
+            if (NF == 2)      { type = $2; count = 1 }
+            else if (NF == 3) { type = $2; count = $3 }
+            else exit
+            if (type !~ /^[A-Za-z0-9_.]+$/) exit
+            if (count !~ /^[0-9]+$/) exit
+            if (count + 0 < 1) exit
+            printf "%s\t%d", type, count
+            ok = 1
+        }
+        END { exit (ok ? 0 : 1) }'
 }
 
 # ------------------------------------------------------------------ qos limits

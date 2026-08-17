@@ -43,11 +43,48 @@ is "too many fields"       "-2"     "$(slurm_time_secs '1-2:3:4:5')"
 is "negative rejected"     "-2"     "$(slurm_time_secs '-5')"
 
 echo "== mem_to_mb =="
+# Grammar probed with `sbatch --test-only`: <int>[KMGT][B], case-insensitive.
 is "bare number is MB"     "512"    "$(mem_to_mb 512)"
-is "G suffix"              "4096"   "$(mem_to_mb 4G)"
+is "K suffix"              "4"      "$(mem_to_mb 4096K)"
 is "M suffix"              "8000"   "$(mem_to_mb 8000M)"
+is "G suffix"              "4096"   "$(mem_to_mb 4G)"
 is "T suffix"              "1048576" "$(mem_to_mb 1T)"
+# Optional trailing B — Slurm accepts these, and reading 80GB as 80M made the cap
+# check disagree with Slurm in the dangerous direction.
+is "GB suffix"             "4096"   "$(mem_to_mb 4GB)"
+is "80GB is not 80M"       "81920"  "$(mem_to_mb 80GB)"
+is "MB suffix"             "8000"   "$(mem_to_mb 8000MB)"
+is "lowercase g"           "4096"   "$(mem_to_mb 4g)"
+is "mixed case Gb"         "4096"   "$(mem_to_mb 4Gb)"
 is "empty"                 "-1"     "$(mem_to_mb '')"
+# --mem=0 means ALL memory on the node, so it gets its own sentinel and is never
+# compared against a cap as though it were nothing.
+is "zero is special"       "-3"     "$(mem_to_mb 0)"
+# Malformed: Slurm rejects all of these, so they must not coerce to a number.
+is "letters rejected"      "-2"     "$(mem_to_mb abc)"
+is "decimal rejected"      "-2"     "$(mem_to_mb 4.5G)"
+is "unknown unit rejected" "-2"     "$(mem_to_mb 4X)"
+is "GiB rejected"          "-2"     "$(mem_to_mb 4GiB)"
+is "trailing junk"         "-2"     "$(mem_to_mb 4G5)"
+is "negative rejected"     "-2"     "$(mem_to_mb -1G)"
+
+echo "== gres_gpu_parse =="
+gp() { gres_gpu_parse "$1" 2>/dev/null || echo INVALID; }
+is "typed with count"      "h100	4"  "$(gp gpu:h100:4)"
+is "typed, count omitted"  "h100	1"  "$(gp gpu:h100)"
+is "type with dots/digits" "rtx_pro_6000.24gb	2" "$(gp gpu:rtx_pro_6000.24gb:2)"
+# Each of these is rejected by Slurm; the old parser coerced them all to count 0,
+# which then silently passed every downstream cap check.
+is "non-numeric count"     "INVALID" "$(gp gpu:h100:abc)"
+is "empty type"            "INVALID" "$(gp gpu::2)"
+is "zero count"            "INVALID" "$(gp gpu:h100:0)"
+is "negative count"        "INVALID" "$(gp gpu:h100:-1)"
+is "too many fields"       "INVALID" "$(gp gpu:h100:1:extra)"
+is "not a gpu gres"        "INVALID" "$(gp mps:100)"
+is "bare gpu"              "INVALID" "$(gp gpu)"
+# An untyped "gpu:2" needs no special case: it parses as the type "2", and the
+# caller's "does this type exist" check rejects it — exactly as Slurm does.
+is "untyped parses as type" "2	1"  "$(gp gpu:2)"
 
 echo "== tres_cap (parses a MaxTRESPU string) =="
 T='cpu=10,gres/gpu:a100=0,gres/gpu:h100=1,gres/gpu=2,mem=75G,node=2'

@@ -103,6 +103,43 @@ else
     skip "PartitionTimeLimit" "needs paygo + a wckey + job_cpu_long"
 fi
 
+echo "memory grammar must agree with Slurm"
+if have_qos job_gratis; then
+    for m in 4GB 8g 4096K; do
+        check "valid --mem=$m" --account=gratis --partition=epyc2 --qos=job_gratis \
+            --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem="$m"
+    done
+    for m in abc 4.5G 4GiB 4X -1G; do
+        check "malformed --mem=$m" --account=gratis --partition=epyc2 --qos=job_gratis \
+            --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem="$m"
+    done
+    # The dangerous case: a B-suffixed value large enough to breach the QoS cap. Read as
+    # megabytes it looks tiny and sails through.
+    if have_qos job_debug && [ -n "$(qos_cap job_debug mem)" ]; then
+        big=$(( $(mem_to_mb "$(qos_cap job_debug mem)") / 1024 * 3 ))
+        check "B-suffixed value over the cap" --account=gratis --partition=epyc2 \
+            --qos=job_debug --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 \
+            --mem="${big}GB"
+    fi
+else
+    skip "memory grammar" "no job_gratis"
+fi
+
+echo "malformed resource counts must be rejected, valid ranges must not"
+if have_qos job_gratis; then
+    BASE_P="--account=gratis --partition=epyc2 --qos=job_gratis --time=00:10:00 --mem=1G"
+    # shellcheck disable=SC2086
+    check "--nodes=abc"         $BASE_P --nodes=abc --ntasks=1 --cpus-per-task=1
+    # shellcheck disable=SC2086
+    check "--ntasks=abc"        $BASE_P --nodes=1 --ntasks=abc --cpus-per-task=1
+    # shellcheck disable=SC2086
+    check "--cpus-per-task=abc" $BASE_P --nodes=1 --ntasks=1 --cpus-per-task=abc
+    # shellcheck disable=SC2086
+    check "--nodes=1-2 is a legal range" $BASE_P --nodes=1-2 --ntasks=1 --cpus-per-task=1
+else
+    skip "resource counts" "no job_gratis"
+fi
+
 echo "GPU caps count total GPUs, not per node"
 if have_qos job_gpu_preemptable; then
     # Pick a type whose cap is >= 2, so "cap per node x 2 nodes" is genuinely over it.
@@ -120,6 +157,20 @@ if have_qos job_gpu_preemptable; then
             --account=gratis --partition=gpu-invest --qos=job_gpu_preemptable \
             --time=01:00:00 --nodes=2 --ntasks=2 --cpus-per-task=2 --mem=8G \
             --gres=gpu:"$gtype":"$cap"
+        # Malformed GRES: every one of these was previously coerced to count 0 and passed.
+        for bad in "gpu:$gtype:abc" "gpu::2" "gpu:$gtype:0" "gpu:$gtype:-1" "gpu:$gtype:1:extra"; do
+            check "malformed --gres=$bad" \
+                --account=gratis --partition=gpu-invest --qos=job_gpu_preemptable \
+                --time=01:00:00 --nodes=1 --ntasks=1 --cpus-per-task=2 --mem=8G --gres="$bad"
+        done
+        # --gres is per node, so more nodes never satisfy an oversized per-node ask.
+        pernode=$(partition_gpu_per_node gpu-invest "$gtype")
+        if [ "$pernode" -gt 0 ]; then
+            check "per-node ask beyond one node's hardware" \
+                --account=gratis --partition=gpu-invest --qos=job_gpu_preemptable \
+                --time=01:00:00 --nodes=2 --ntasks=2 --cpus-per-task=2 --mem=8G \
+                --gres=gpu:"$gtype":$(( pernode + 1 ))
+        fi
     else
         skip "GPU caps" "no usable gpu type/cap on gpu-invest"
     fi

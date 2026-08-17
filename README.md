@@ -16,10 +16,11 @@ change; anything written into a markdown table is stale the week after it is wri
 this guide is in two halves:
 
 - **Prose** that teaches the rules and the procedure, and never quotes a current limit.
-- **Two scripts** that read the live state, so the agent never has to guess.
+- **Four commands** that read the live state, so the agent never has to guess.
 
-The scripts are also what makes this work outside Claude Code. Codex and Copilot have no
-skill mechanism, but they can run a command.
+Claude Code and GitHub Copilot both discover the installed Agent Skill. Codex does not, but
+it reads the always-on rules and can run the commands — which is where the correctness
+actually lives, so it loses little.
 
 ## Install
 

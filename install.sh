@@ -8,13 +8,19 @@
 #   ./install.sh --uninstall         undo a global install
 #
 # Global install:
-#   ~/.local/bin/{ubelix-facts.sh,sbatch-preflight.sh}   symlinks
-#   ~/.claude/skills/ubelix[-dsl]                        symlinks (Claude Code)
-#   ~/.claude/CLAUDE.md                                  marked block importing AGENTS.md
-#   ~/.codex/AGENTS.md                                   marked block with AGENTS.md inlined
+#   ~/.local/bin/*.sh            symlinks to the four commands
+#   ~/.claude/skills/ubelix[-dsl]  symlink — discovered by Claude Code AND GitHub Copilot
+#   ~/.claude/CLAUDE.md          marked block importing AGENTS.md and your preferences
+#   ~/.codex/AGENTS.md           marked block with both inlined (Codex has no skill lookup)
 #
-# Existing files are backed up before they are touched, and every edit is confined to a
-# marked block so --uninstall can remove exactly what was added.
+# Project install (--project) merges the same rules into that project's AGENTS.md,
+# CLAUDE.md and .github/copilot-instructions.md, and copies the self-contained skill to
+# .claude/skills/ubelix/ so the instructions it ships are actually followable there.
+#
+# Nothing is overwritten: files are edited only inside a marked block, existing content is
+# preserved, and anything touched is backed up under a name that never collides.
+# --uninstall reverses a global install; a project install is undone by deleting the
+# marked block and .claude/skills/ubelix/.
 #
 set -euo pipefail
 
@@ -51,10 +57,27 @@ say()  { printf '  %s\n' "$*"; }
 act()  { if [ "$DRY" = 1 ]; then printf '  would: %s\n' "$*"; else printf '  %s\n' "$*"; fi; }
 run()  { [ "$DRY" = 1 ] || "$@"; }
 
+# Never overwrite an existing backup: two installs in the same second would otherwise
+# reuse the name, and the pristine copy would be replaced by the already-installed one.
+backup_name() {
+    local base="$1.bak-$STAMP" n=1
+    while [ -e "$base" ]; do base="$1.bak-$STAMP.$n"; n=$((n+1)); done
+    printf '%s' "$base"
+}
+
 backup() {
     [ -e "$1" ] || return 0
-    act "backup $1 -> $1.bak-$STAMP"
-    run cp -p "$1" "$1.bak-$STAMP"
+    local dest; dest=$(backup_name "$1")
+    act "backup $1 -> $dest"
+    run cp -p "$1" "$dest"
+}
+
+# Same, for a directory tree.
+backup_tree() {
+    [ -e "$1" ] || return 0
+    local dest; dest=$(backup_name "$1")
+    act "backup $1/ -> $dest/"
+    run cp -Rp "$1" "$dest"
 }
 
 # link <target> <linkname>
@@ -164,18 +187,28 @@ skill in .claude/skills/ubelix/."
     # Ship the skill itself, which carries its own assets.
     echo
     echo "skill + assets"
-    act "copy skill to $PROJECT/.claude/skills/ubelix"
-    if [ "$DRY" = 0 ]; then
-        mkdir -p "$PROJECT/.claude/skills"
-        rm -rf "$PROJECT/.claude/skills/ubelix"
-        cp -R "$REPO/skills/ubelix" "$PROJECT/.claude/skills/ubelix"
-    fi
-    if [ "$WITH_DSL" = 1 ]; then
-        act "copy dsl skill to $PROJECT/.claude/skills/ubelix-dsl"
-        if [ "$DRY" = 0 ]; then
-            rm -rf "$PROJECT/.claude/skills/ubelix-dsl"
-            cp -R "$REPO/skills/ubelix-dsl" "$PROJECT/.claude/skills/ubelix-dsl"
+    # Copy into a staging directory and swap, so a failed copy cannot leave the project
+    # with no skill at all. Anything already there is backed up first, never deleted
+    # silently — it may be someone's customised copy.
+    install_skill() {
+        local src="$1" dest="$2" stage
+        if [ -e "$dest" ]; then
+            backup_tree "$dest"
+            act "replace $dest"
+        else
+            act "install $dest"
         fi
+        [ "$DRY" = 0 ] || return 0
+        mkdir -p "$(dirname -- "$dest")"
+        stage="$dest.staging.$$"
+        rm -rf "$stage"
+        cp -R "$src" "$stage" || { rm -rf "$stage"; echo "  copy failed; left $dest alone" >&2; return 1; }
+        rm -rf "$dest"
+        mv "$stage" "$dest"
+    }
+    install_skill "$REPO/skills/ubelix" "$PROJECT/.claude/skills/ubelix"
+    if [ "$WITH_DSL" = 1 ]; then
+        install_skill "$REPO/skills/ubelix-dsl" "$PROJECT/.claude/skills/ubelix-dsl"
     fi
 
     echo

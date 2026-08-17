@@ -236,30 +236,38 @@ GRES=$(g gres)
 GPU_TYPES=""
 [ -n "$PART" ] && GPU_TYPES=$(partition_gpu_types "$PART")
 
+gtype=""; gnum=""
 if [ -n "$GRES" ]; then
     case "$GRES" in
         gpu:*) : ;;
         *) warn "--gres=$GRES is not a gpu request" "unrecognised by this check" ;;
     esac
-    gtype=$(printf '%s' "$GRES" | awk -F: '{ if (NF >= 3) print $2 }')
-    gnum=$(printf '%s'  "$GRES" | awk -F: '{ print (NF >= 3 ? $3 : $2) + 0 }')
 
-    if [ -z "$PART" ]; then
+    # Parse strictly before validating anything: a count that silently coerces to zero
+    # makes every downstream cap check pass.
+    if parsed=$(gres_gpu_parse "$GRES"); then
+        gtype=${parsed%%$'\t'*}
+        gnum=${parsed##*$'\t'}
+        ok "--gres parses as $gnum x $gtype"
+    else
+        fail "--gres=$GRES is not a valid GPU request" \
+             "expected gpu:<type> or gpu:<type>:<positive integer>"
+    fi
+
+    if [ -z "$gtype" ]; then
+        :                                       # already failed above
+    elif [ -z "$PART" ]; then
         note "              (gpu type not checked: the partition above is invalid)"
     elif [ -z "$GPU_TYPES" ]; then
         fail "partition '$PART' has no GPUs, but --gres=$GRES was requested" \
              "use gpu or gpu-invest"
-    elif [ -z "$gtype" ]; then
-        warn "--gres=gpu:$gnum has no type" \
-             "you get whatever type is free; pin it, e.g. gpu:rtx4090:$gnum"
     elif printf '%s\n' "$GPU_TYPES" | grep -qx "$gtype"; then
         ok "gpu type $gtype exists on $PART"
         pernode=$(partition_gpu_per_node "$PART" "$gtype")
-        if [ "$pernode" -gt 0 ] && [ "$gnum" -gt "$pernode" ] && [ "$(g nodes)" != "" ]; then
-            : # multi-node request, --gres is per node; leave it
-        elif [ "$pernode" -gt 0 ] && [ "$gnum" -gt "$pernode" ]; then
-            fail "--gres asks for $gnum x $gtype but a node has at most $pernode" \
-                 "no single node can satisfy this"
+        # --gres is PER NODE, so more nodes never make an oversized per-node ask fit.
+        if [ "$pernode" -gt 0 ] && [ "$gnum" -gt "$pernode" ]; then
+            fail "--gres asks for $gnum x $gtype per node, but a node has at most $pernode" \
+                 "--gres is per node; adding nodes does not help"
         fi
     else
         # shellcheck disable=SC2046
@@ -278,6 +286,22 @@ fi
 # --------------------------------------------------------------------- 6. mem
 
 MEM=$(g mem); MPC=$(g mem-per-cpu)
+
+# Validate before any arithmetic. "80GB" silently read as 80M would make the cap check
+# below disagree with Slurm in the dangerous direction.
+MEM_MB=-1; MPC_MB=-1; MEM_ALL=0
+for _k in mem mem-per-cpu; do
+    _v=$(g "$_k"); [ -n "$_v" ] || continue
+    _mb=$(mem_to_mb "$_v")
+    case "$_mb" in
+        -2) fail "--$_k=$_v is invalid" "$(mem_why -2)" ;;
+        -3) MEM_ALL=1
+            [ "$_k" = mem ] && ok "--mem=0 requests all memory on the node" \
+                            || fail "--mem-per-cpu=0 is not meaningful" "$(mem_why -3)" ;;
+        *)  [ "$_k" = mem ] && MEM_MB=$_mb || MPC_MB=$_mb ;;
+    esac
+done
+
 if [ -n "$MEM" ] && [ -n "$MPC" ]; then
     fail "both --mem and --mem-per-cpu set" "Slurm rejects this combination"
 elif [ -z "$MEM" ] && [ -z "$MPC" ] && [ -n "$PART" ]; then
@@ -309,10 +333,23 @@ NTASKS=$(g ntasks)
 NTPN=$(g ntasks-per-node)
 CPT=$(g cpus-per-task);    CPT=${CPT:-1}
 
-case "$NODES$NTASKS$NTPN$CPT" in
-    *[!0-9]*) TRES_OK=0 ;;                  # a range like --nodes=2-4, or unset weirdness
-    *)        TRES_OK=1 ;;
-esac
+# Malformed counts are a hard failure — Slurm rejects them — but a legal range like
+# --nodes=2-4 is fine and merely makes the exact total unknowable.
+TRES_OK=1; RANGE=0
+for _f in "nodes=$NODES" "ntasks=$NTASKS" "ntasks-per-node=$NTPN" "cpus-per-task=$CPT"; do
+    _k=${_f%%=*}; _v=${_f#*=}
+    [ -n "$_v" ] || continue
+    case "$_v" in
+        *[!0-9]*)
+            if [ "$_k" = nodes ] && printf '%s' "$_v" | grep -qE '^[0-9]+-[0-9]+$'; then
+                RANGE=1; TRES_OK=0
+            else
+                fail "--$_k=$_v is not a valid count" "Slurm rejects this"
+                TRES_OK=0
+            fi ;;
+    esac
+done
+[ "$RANGE" = 1 ] && ok "--nodes is a range; exact totals cannot be computed"
 
 if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
     if   [ -n "$NTPN" ];   then TASKS=$(( NODES * NTPN ))
@@ -321,9 +358,12 @@ if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
     fi
     TOT_CPUS=$(( TASKS * CPT ))
 
+    # --mem=0 means "all memory on the node", an amount this cannot know, so the memory
+    # cap is left unverified rather than compared against a literal zero.
     TOT_MEM=-1
-    if   [ -n "$MEM" ]; then TOT_MEM=$(( $(mem_to_mb "$MEM") * NODES ))
-    elif [ -n "$MPC" ]; then TOT_MEM=$(( $(mem_to_mb "$MPC") * TOT_CPUS ))
+    if   [ "$MEM_ALL" = 1 ];   then TOT_MEM=-1
+    elif [ "$MEM_MB" -ge 0 ];  then TOT_MEM=$(( MEM_MB * NODES ))
+    elif [ "$MPC_MB" -ge 0 ];  then TOT_MEM=$(( MPC_MB * TOT_CPUS ))
     fi
 
     cap_cpu=$(qos_cap  "$QOS" cpu)
@@ -339,7 +379,9 @@ if [ "$TRES_OK" = 1 ] && [ -n "$QOS" ]; then
 
     if [ -n "$cap_mem" ] && [ "$TOT_MEM" -ge 0 ]; then
         cap_mem_mb=$(mem_to_mb "$cap_mem")
-        if [ "$TOT_MEM" -gt "$cap_mem_mb" ]; then
+        if [ "$cap_mem_mb" -lt 0 ]; then
+            warn "could not read the qos memory cap ('$cap_mem'), so it was not verified"
+        elif [ "$TOT_MEM" -gt "$cap_mem_mb" ]; then
             fail "${TOT_MEM}M total memory requested but qos '$QOS' caps you at $cap_mem" \
                  "Slurm rejects this as QOSMaxMemoryPerUser"
         else
@@ -441,6 +483,7 @@ done
 # ------------------------------------------------------------------- 8. shape
 
 CPT=$(g cpus-per-task)
+case "$CPT" in *[!0-9]*) CPT="" ;; esac      # already reported above; do not compare it
 if [ -n "$CPT" ] && [ -n "$PART" ]; then
     minc=$(partition_min_cpus "$PART")
     if [ "$minc" -gt 0 ] && [ "$CPT" -gt "$minc" ]; then

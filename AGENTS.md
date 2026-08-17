@@ -78,8 +78,19 @@ If those scripts are not on `PATH`, they are in the `bin/` directory of this gui
 
 ## More detail
 
-Templates to start from are in `templates/`. For anything beyond the rules above —
-choosing a partition, storage layout, Lmod, Apptainer, OnDemand, or diagnosing a specific
-error message — read `skills/ubelix/SKILL.md` and the files in
-`skills/ubelix/references/`. `references/failures.md` is a symptom-to-fix table for the
-errors that actually recur here; check it before theorising about a Slurm error.
+Everything beyond these rules — choosing a partition, storage layout, Lmod, Apptainer,
+OnDemand, job templates to start from, and a symptom-to-fix table for the errors that
+recur here — lives in the **`ubelix` skill**, together with its own `templates/`,
+`references/` and `bin/`.
+
+Claude Code and GitHub Copilot discover that skill automatically. Otherwise find its
+`SKILL.md` in whichever of these exists and read the paths relative to it:
+
+```
+.claude/skills/ubelix/          in a project the guide was installed into
+~/.claude/skills/ubelix/        a global install
+skills/ubelix/                  this repository
+```
+
+Check `references/failures.md` before theorising about a Slurm error — most of them here
+are already in that table.
