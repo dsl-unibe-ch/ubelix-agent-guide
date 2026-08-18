@@ -106,7 +106,7 @@ reaper=1
 reaper_account=gratis
 reaper_partition=epyc2
 reaper_qos=job_gratis
-reaper_time=00:05:00
+reaper_time=00:15:00
 reaper_mem=256M
 reap_wait=300
 mail_auto=1
@@ -811,6 +811,18 @@ arm_reaper() {
                 warn "put it on /storage or /scratch/network instead" ;;
         esac
     done
+
+    # The reaper must outlive its own polling. reap_wait can consume the whole budget,
+    # the in-flight wait adds 60s and delivery its retries — so a wall clock equal to
+    # reap_wait means the job is killed mid-poll and never sends anything, which is the
+    # exact silence the fallback exists to prevent.
+    local wall poll
+    wall=$(slurm_elapsed_secs "$(c reaper_time)")
+    poll=$(c reap_wait); case "$poll" in ''|*[!0-9]*) poll=300 ;; esac
+    if [ "$wall" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 150)) ]; then
+        warn "reaper_time ($(c reaper_time)) leaves no room for reap_wait (${poll}s)"
+        warn "the reaper would be killed before it could report — raise reaper_time"
+    fi
 
     mkdir -p "$STATE_DIR" 2>/dev/null || true
 

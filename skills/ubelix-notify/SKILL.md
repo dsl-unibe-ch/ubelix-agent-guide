@@ -129,7 +129,7 @@ with a tally: `97 completed, 3 failed`.
 
 ## Cost
 
-The reaper asks for 1 CPU, 256 MB and 5 minutes on `epyc2`/`job_gratis` — free, and it does
+The reaper asks for 1 CPU, 256 MB and 15 minutes on `epyc2`/`job_gratis` — free, and it does
 not start until the watched job is over, so it competes for nothing while that job runs.
 It does occupy one entry in your queue in the meantime, shown as `notify-<jobid>` with
 reason `Dependency`.

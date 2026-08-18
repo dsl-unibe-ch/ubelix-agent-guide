@@ -246,6 +246,17 @@ is "failing job keeps its code" "42" "$?"
 env -u UBELIX_NOTIFY_BIN HOME=/nonexistent PATH=/usr/bin:/bin "$TMP/job.sh" >/dev/null 2>&1
 is "missing command is survivable" "0" "$?"
 
+echo "== the reaper must outlive its own polling =="
+# reap_wait == reaper_time meant the companion job was killed mid-poll and never sent
+# the "outcome unknown" fallback — reintroducing the silence that fallback exists to
+# prevent. The shipped defaults must leave room for poll + inflight wait + retries.
+def_time=$(sed -n 's/^reaper_time=//p' "$NOTIFY" | head -1)
+def_wait=$(sed -n 's/^reap_wait=//p'  "$NOTIFY" | head -1)
+wall=$(slurm_elapsed_secs "$def_time")
+if [ "$wall" -ge $((def_wait + 150)) ]; then ok
+else bad "shipped reaper_time covers reap_wait" ">=$((def_wait + 150))s" "${wall}s"; fi
+is "reaper_time parses"  "900" "$wall"
+
 echo "== hook signal behaviour (proved by running it, not by reading traps) =="
 # The previous version of these checks inspected `trap -p` output, which cannot tell you
 # what the handler DOES. It re-raised USR1, whose default action is to terminate with
