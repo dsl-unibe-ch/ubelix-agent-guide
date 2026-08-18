@@ -87,6 +87,18 @@ For a job that is already queued or running:
 ubelix-notify.sh watch 12574167
 ```
 
+**`watch` buys you one path, not two.** The hook has to be sourced *inside the script*
+before submission, so a job already in the queue can only ever get the reaper. That still
+covers OOM, `scancel`, preemption and node failure — the cases that matter most — but
+there is no second, independent path if the reaper itself fails to submit or deliver.
+
+Slurm's own mail can still be added to a job that is already queued, and it is generated
+by `slurmctld`, so it is genuinely independent:
+
+```bash
+scontrol update JobId=12574167 MailType=END,FAIL,TIME_LIMIT MailUser=you@example.org
+```
+
 To be warned *before* a time limit or a preemption instead of after, the job must ask
 Slurm for a signal — and it must be the `B:` form, or the batch shell never sees it:
 
@@ -106,6 +118,23 @@ so the hook reports and re-raises it, and the recorded exit status stays a truth
 Sourcing the hook does not replace an existing `EXIT`, `TERM` or `USR1` handler — yours
 runs first, then the notification. Sourcing it twice is a no-op. Your checkpointing keeps
 working.
+
+## Your config is a snapshot, so check it
+
+`setup` writes values into `notify.conf`, which means **a corrected default in this script
+does not reach a config that already exists**. That is not hypothetical: an early version
+shipped `reaper_time=00:05:00` against `reap_wait=300` — equal, so the reaper was
+SIGKILLed mid-wait and the safety net silently did nothing, on exactly the jobs it existed
+to cover.
+
+```bash
+ubelix-notify.sh config     # validates as well as prints
+```
+
+It flags a `reaper_time` that leaves no room for `reap_wait`, a transport with no way to
+reach you, and a config on node-local storage. Newer configs leave the rarely-tuned keys
+commented out so they keep tracking the script's defaults; uncomment one only to override
+it deliberately.
 
 ## Configuration keys
 

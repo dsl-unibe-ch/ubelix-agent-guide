@@ -164,6 +164,40 @@ load_config() {
 
 c() { printf '%s' "${CFG[$1]:-}"; }
 
+# `setup` writes the defaults of the day into notify.conf, which makes every config a
+# snapshot: raising a default in this script does NOT reach anyone who already ran setup.
+# So the dangerous combinations have to be checked at run time, not just shipped correctly.
+# Returns the number of problems found.
+validate_config() {
+    local problems=0 wall poll
+
+    wall=$(slurm_elapsed_secs "$(c reaper_time)")
+    poll=$(c reap_wait); case "$poll" in ''|*[!0-9]*) poll=300 ;; esac
+    if [ "${wall:--1}" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 150)) ]; then
+        warn "reaper_time=$(c reaper_time) leaves no room for reap_wait=${poll}s"
+        warn "  the reaper is killed mid-wait and the safety net silently does nothing"
+        warn "  fix: set reaper_time=00:15:00 in $CONF"
+        problems=$((problems + 1))
+    fi
+
+    case ",$(c transport)," in
+        *,mail,*) [ -n "$(c mail_to)" ] || {
+            warn "transport includes mail but mail_to is empty"; problems=$((problems + 1)); } ;;
+    esac
+    case ",$(c transport)," in
+        *,telegram,*) { [ -n "$(c telegram_token)" ] && [ -n "$(c telegram_chat)" ]; } || {
+            warn "transport includes telegram but the token or chat id is missing"
+            problems=$((problems + 1)); } ;;
+    esac
+
+    case "$CONF" in
+        /tmp/*|/var/tmp/*|/scratch/local/*)
+            warn "$CONF is node-local; the reaper runs on another node and cannot read it"
+            problems=$((problems + 1)) ;;
+    esac
+    return "$problems"
+}
+
 # ------------------------------------------------------------------- formatting
 
 # secs_to_human <seconds> -> "3h 04m", "12m 05s", "41s"
@@ -932,7 +966,18 @@ arm_reaper() {
 cmd_watch() {
     local jobid="${1:-}"
     [ -n "$jobid" ] || { echo "watch needs a job id" >&2; return 2; }
-    arm_reaper "$jobid"
+    arm_reaper "$jobid" || return 1
+
+    # Be honest about what this does and does not buy. The in-job hook has to be sourced
+    # inside the script BEFORE submission, so a job that is already queued can only ever
+    # have the reaper — one path, not the two the design assumes.
+    note "watch arms the reaper only: the in-job hook must be sourced before submission,"
+    note "so this job has a single coverage path."
+    if [ -n "$(c mail_to)" ] && have scontrol; then
+        note "add Slurm's independent backstop to it with:"
+        note "    scontrol update JobId=$jobid MailType=END,FAIL,TIME_LIMIT MailUser=$(c mail_to)"
+    fi
+    return 0
 }
 
 cmd_submit() {
@@ -971,6 +1016,7 @@ cmd_submit() {
 }
 
 cmd_test() {
+    validate_config || true
     local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || die "mktemp failed"
     {
         printf '\xf0\x9f\x93\xa1 <b>ubelix-notify</b> test\n'
@@ -999,6 +1045,10 @@ cmd_config() {
         esac
         printf '%-18s %s\n' "$k" "${v:-${C_DIM}(unset)${C_OFF}}"
     done
+    echo
+    if validate_config; then
+        printf '%sconfig looks sound.%s\n' "${C_GRN}" "${C_OFF}"
+    fi
 }
 
 cmd_setup() {
@@ -1112,13 +1162,17 @@ Find the chat id in that integration's own config or run history, or message
         printf 'log_tail=%s\n' "$(c log_tail)"
         printf '# stay quiet about successes shorter than this many seconds (0 = never)\n'
         printf 'min_seconds=%s\n\n' "$(c min_seconds)"
-        printf '# the companion job that reports OOM / scancel / preemption / node failure\n'
+        printf '# The companion job that reports OOM / scancel / preemption / node failure.\n'
+        printf '# These are COMMENTED OUT on purpose: left commented they track the\n'
+        printf '# defaults in ubelix-notify.sh, so a corrected default reaches you. Writing\n'
+        printf '# them out froze an old reaper_time in place and quietly broke the safety net.\n'
         printf 'reaper=%s\n' "$(c reaper)"
-        printf 'reaper_account=%s\n' "$(c reaper_account)"
-        printf 'reaper_partition=%s\n' "$(c reaper_partition)"
-        printf 'reaper_qos=%s\n' "$(c reaper_qos)"
-        printf 'reaper_time=%s\n' "$(c reaper_time)"
-        printf 'reaper_mem=%s\n\n' "$(c reaper_mem)"
+        printf '#reaper_account=%s\n' "$(c reaper_account)"
+        printf '#reaper_partition=%s\n' "$(c reaper_partition)"
+        printf '#reaper_qos=%s\n' "$(c reaper_qos)"
+        printf '#reaper_time=%s\n' "$(c reaper_time)"
+        printf '#reaper_mem=%s\n' "$(c reaper_mem)"
+        printf '#reap_wait=%s\n\n' "$(c reap_wait)"
         printf '# add Slurm`s own --mail-type to jobs submitted with `ubelix-notify.sh submit`\n'
         printf 'mail_auto=%s\n' "$(c mail_auto)"
         printf 'mail_type=%s\n' "$(c mail_type)"

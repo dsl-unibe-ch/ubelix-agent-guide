@@ -378,6 +378,15 @@ See the `ubelix-notify` skill.
 Missing the `B:` prefix. Without it Slurm signals the job *steps*, not the batch shell,
 so no `trap` in the job script is reached. It must be `--signal=B:TERM@60`.
 
+### The reaper was submitted but never reported anything
+
+Check `reaper_time` against `reap_wait` in `~/.config/ubelix-agent/notify.conf`. If the
+wall clock is not comfortably larger than the polling budget, the reaper is killed while
+still waiting for `sacct` and never sends. `ubelix-notify.sh config` now flags this.
+
+The cause is that `setup` wrote the defaults of its day into the file, so a config created
+before the default was corrected keeps the old, broken value.
+
 ### Slurm mail never arrives
 
 `MailDomain` is unset on this cluster, so an unqualified `--mail-user=jsmith` has nowhere

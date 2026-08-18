@@ -250,6 +250,36 @@ is "failing job keeps its code" "42" "$?"
 env -u UBELIX_NOTIFY_BIN HOME=/nonexistent PATH=/usr/bin:/bin "$TMP/job.sh" >/dev/null 2>&1
 is "missing command is survivable" "0" "$?"
 
+echo "== validate_config catches a config that silently disables the safety net =="
+# setup writes the defaults of the day into notify.conf, so raising a default in the
+# script does NOT reach anyone who already ran setup. A real user was left with
+# reaper_time=00:05:00 against reap_wait=300s: the reaper is SIGKILLed mid-wait and the
+# safety net does nothing, which is the exact opposite of its purpose.
+# The suite's own scratch dir lives in /tmp, which validate_config correctly flags as
+# node-local. Point CONF at a shared-looking path so these assertions test one thing.
+CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
+vc() {
+    CFG[reaper_time]="$1"; CFG[reap_wait]="$2"
+    CFG[transport]=telegram; CFG[telegram_token]=x; CFG[telegram_chat]=1
+    validate_config 2>/dev/null; printf '%s' "$?"
+}
+is "equal budgets are rejected"   "1" "$(vc 00:05:00 300)"
+is "15 min covers a 300s wait"    "0" "$(vc 00:15:00 300)"
+is "10 min covers a 300s wait"    "0" "$(vc 00:10:00 300)"
+is "7 min does not"               "1" "$(vc 00:07:00 300)"
+# A transport with no way to reach anyone is equally silent.
+CFG[reaper_time]=00:15:00; CFG[reap_wait]=300
+CFG[transport]=mail; CFG[mail_to]=""
+is "mail with no address"         "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
+CFG[transport]=telegram; CFG[telegram_token]=""; CFG[telegram_chat]=""
+is "telegram with no token"       "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
+CFG[transport]=telegram; CFG[telegram_token]=x; CFG[telegram_chat]=1
+# A config on node-local storage is unreadable from the reaper's node — the failure that
+# actually happened here once, and it is silent.
+CONF=/tmp/notify.conf
+is "node-local config rejected"   "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
+CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
+
 echo "== concurrent senders: exactly one delivery =="
 # The primitive lock test proves job_lock is atomic; it does NOT prove every delivery
 # path takes it. Race N senders through the same critical section and count winners.
