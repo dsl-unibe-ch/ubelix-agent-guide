@@ -280,6 +280,43 @@ CONF=/tmp/notify.conf
 is "node-local config rejected"   "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
 CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
 
+echo "== lock ownership: a released lock must be OUR lock =="
+rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
+# rm -rf by job id alone let a slow original owner delete the REPLACEMENT lock that a
+# stealer had already created, handing the critical section to a third party.
+job_lock 888 0
+tok_a="$_HELD_TOKEN"
+# Simulate B stealing and installing its own lock while A still thinks it holds one.
+rm -rf "$UBELIX_NOTIFY_STATE/888.lock"
+mkdir -p "$UBELIX_NOTIFY_STATE/888.lock"; echo "B-token" > "$UBELIX_NOTIFY_STATE/888.lock/token"
+_HELD_TOKEN="$tok_a"                 # A is still holding its stale belief
+job_unlock 888                        # A releases — must NOT remove B's lock
+is "A cannot release B's lock" "B-token" "$(cat "$UBELIX_NOTIFY_STATE/888.lock/token" 2>/dev/null)"
+rm -rf "$UBELIX_NOTIFY_STATE/888.lock"
+
+echo "== an orphaned lock must not outlive the actors that can reclaim it =="
+# A hook SIGKILLed mid-delivery leaves a lock nobody releases. If staleness exceeds every
+# caller's patience, the reaper gives up and the job is never reported at all.
+is "staleness is below the reaper's wait" "yes" \
+   "$([ "$LOCK_STALE_SECS" -lt 300 ] && echo yes || echo no)"
+is "staleness is above a healthy hold"    "yes" \
+   "$([ "$LOCK_STALE_SECS" -gt 60 ] && echo yes || echo no)"
+# An aged orphan is actually stolen, not waited on forever.
+mkdir -p "$UBELIX_NOTIFY_STATE/889.lock"; echo "dead-holder" > "$UBELIX_NOTIFY_STATE/889.lock/token"
+touch -d "-10 minutes" "$UBELIX_NOTIFY_STATE/889.lock"
+job_lock 889 0 2>/dev/null
+is "stale lock is stolen"        "0" "$?"
+is "stealer owns it afterwards"  "$_HELD_TOKEN" "$(cat "$UBELIX_NOTIFY_STATE/889.lock/token" 2>/dev/null)"
+job_unlock 889
+
+echo "== an unusable state dir must not look like a successful lock =="
+# Returning 0 here meant both senders believed they were alone in the critical section.
+_saved_state="$UBELIX_NOTIFY_STATE"
+UBELIX_NOTIFY_STATE=/proc/cannot/create/this; STATE_DIR="$UBELIX_NOTIFY_STATE"
+job_lock 890 0 2>/dev/null
+is "unusable state dir is not 0" "2" "$?"
+UBELIX_NOTIFY_STATE="$_saved_state"; STATE_DIR="$_saved_state"
+
 echo "== concurrent senders: exactly one delivery =="
 # The primitive lock test proves job_lock is atomic; it does NOT prove every delivery
 # path takes it. Race N senders through the same critical section and count winners.
@@ -330,6 +367,51 @@ is "all good stays good"          "COMPLETED" "$(agg COMPLETED COMPLETED)"
 # Polling must keep waiting while ANY part is still alive, even if the first is done.
 is "still running blocks polling" "RUNNING"   "$(agg COMPLETED RUNNING)"
 is "pending blocks polling"       "PENDING"   "$(agg COMPLETED PENDING COMPLETED)"
+
+echo "== existing TERM and USR1 handlers really run =="
+# bash prints `trap -- 'body' SIGTERM`, not TERM. Stripping the literal name we asked for
+# left "body' SIGTERM", which failed to eval — so TERM and USR1 handlers were silently
+# discarded. EXIT (printed as plain "EXIT") worked, and testing only EXIT hid it.
+sig_job() {   # $1 = signal to install a handler for, $2 = what the job does
+    cat > "$TMP/comp.sh" <<EOF
+#!/bin/bash
+set -uo pipefail
+export UBELIX_NOTIFY_CONF="$TMP/a.conf"
+export UBELIX_NOTIFY_STATE="$TMP/state3"
+export UBELIX_NOTIFY_BIN="$NOTIFY"
+export SLURM_JOB_ID=99888 SLURM_JOB_NAME=comp
+trap 'echo MY_$1_RAN' $1
+source "$REPO/skills/ubelix-notify/templates/notify-hook.sh"
+$2
+EOF
+    chmod +x "$TMP/comp.sh"
+}
+sig_job USR1 'kill -USR1 $$; sleep 0.3; echo DONE; exit 0'
+out=$("$TMP/comp.sh" 2>/dev/null)
+is "existing USR1 handler runs"  "1" "$(printf '%s\n' "$out" | grep -c MY_USR1_RAN)"
+is "job still continues past it" "1" "$(printf '%s\n' "$out" | grep -c DONE)"
+
+sig_job TERM 'kill -TERM $$; sleep 5'
+out=$("$TMP/comp.sh" 2>/dev/null)
+is "existing TERM handler runs"  "1" "$(printf '%s\n' "$out" | grep -c MY_TERM_RAN)"
+
+# A TERM arriving must not discard the job's EXIT cleanup: the hook clears the EXIT trap
+# before re-raising, so it has to run that handler itself or checkpointing is lost.
+cat > "$TMP/termexit.sh" <<EOF
+#!/bin/bash
+set -uo pipefail
+export UBELIX_NOTIFY_CONF="$TMP/a.conf"
+export UBELIX_NOTIFY_STATE="$TMP/state3"
+export UBELIX_NOTIFY_BIN="$NOTIFY"
+export SLURM_JOB_ID=99889 SLURM_JOB_NAME=termexit
+trap 'echo MY_CHECKPOINT' EXIT
+source "$REPO/skills/ubelix-notify/templates/notify-hook.sh"
+kill -TERM \$\$
+sleep 5
+EOF
+chmod +x "$TMP/termexit.sh"
+is "TERM still runs the EXIT cleanup" "1" \
+   "$("$TMP/termexit.sh" 2>/dev/null | grep -c MY_CHECKPOINT)"
 
 echo "== the reaper must outlive its own polling =="
 # reap_wait == reaper_time meant the companion job was killed mid-poll and never sent

@@ -57,6 +57,7 @@ LOG_BUDGET=2400
 # signal. Removing it only after curl returns leaves it behind on Ctrl-C.
 _TMPFILES=()
 _HELD_LOCK=""
+_HELD_TOKEN=""
 # shellcheck disable=SC2317
 _ubn_cleanup() {
     [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null
@@ -365,23 +366,45 @@ marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 # mkdir is the atomic primitive here: it either creates the directory or fails, with no
 # window in between, and that holds across nodes on the shared filesystem.
 #
-# job_lock <jobid> [max_wait_secs]  — exit 0 means we own delivery for this job.
+# Staleness must be SHORTER than the shortest caller's patience, or a lock orphaned by a
+# SIGKILLed hook outlives every actor able to reclaim it and the job is never reported.
+# A live holder only holds this across one delivery (timeout x retries, ~45s), so two
+# minutes is comfortably above a healthy hold and well below the reaper's 300s wait.
+LOCK_STALE_SECS=120
+
+_lock_token() {
+    printf '%s.%s.%s' "$(hostname -s 2>/dev/null || echo n)" "$$" "$(date +%s%N)"
+}
+
+# job_lock <jobid> [max_wait_secs]
+#   0 = acquired, 1 = someone else holds it, 2 = cannot coordinate at all
 job_lock() {
-    local jobid="$1" maxw="${2:-0}" d waited=0
-    mkdir -p "$STATE_DIR" 2>/dev/null || return 0    # no state dir: proceed unlocked
+    local jobid="$1" maxw="${2:-0}" d waited=0 tok now age
+    if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
+        # Returning success here meant callers believed they held a lock that did not
+        # exist, and both senders proceeded into the critical section thinking they were
+        # alone. Say so instead, and let the caller decide.
+        warn "cannot create $STATE_DIR — deliveries are UNCOORDINATED"
+        return 2
+    fi
     d="$STATE_DIR/$jobid.lock"
+    tok=$(_lock_token)
     while :; do
         if mkdir "$d" 2>/dev/null; then
-            _HELD_LOCK="$d"
-            printf '%s %s\n' "$$" "$(hostname -s 2>/dev/null || echo '?')" \
-                > "$d/owner" 2>/dev/null || true
+            printf '%s\n' "$tok" > "$d/token" 2>/dev/null || true
+            _HELD_LOCK="$d"; _HELD_TOKEN="$tok"
             return 0
         fi
-        # A holder that was SIGKILLed never releases. Break a lock that is clearly dead
-        # rather than letting one dead sender silence every later one.
-        if [ -n "$(find "$d" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
-            warn "breaking a stale delivery lock for job $jobid"
-            rm -rf "$d" 2>/dev/null || true
+        now=$(date +%s)
+        age=$(( now - $(stat -c %Y "$d" 2>/dev/null || echo "$now") ))
+        if [ "$age" -gt "$LOCK_STALE_SECS" ]; then
+            # Steal by atomic RENAME, never by rm. Two reclaimers racing on rm -rf could
+            # both proceed, and a slow original owner could later delete the replacement
+            # lock out from under a third party. Exactly one mv of a given source wins.
+            if mv "$d" "$d.dead.$tok" 2>/dev/null; then
+                rm -rf "$d.dead.$tok" 2>/dev/null || true
+                warn "broke a stale delivery lock for job $jobid (held ${age}s)"
+            fi
             continue
         fi
         [ "$waited" -ge "$maxw" ] && return 1
@@ -389,10 +412,18 @@ job_lock() {
     done
 }
 
+# Release only a lock we still hold. After a steal the directory belongs to someone else,
+# and deleting it would hand the critical section to a third party while its real owner
+# was still inside.
 job_unlock() {
-    [ -n "${1:-}" ] || return 0
-    rm -rf "$STATE_DIR/$1.lock" 2>/dev/null || true
-    _HELD_LOCK=""
+    local jobid="${1:-}" d
+    [ -n "$jobid" ] || return 0
+    d="$STATE_DIR/$jobid.lock"
+    if [ -n "${_HELD_TOKEN:-}" ] && [ -f "$d/token" ] &&
+       [ "$(cat "$d/token" 2>/dev/null)" = "$_HELD_TOKEN" ]; then
+        rm -rf "$d" 2>/dev/null || true
+    fi
+    _HELD_LOCK=""; _HELD_TOKEN=""
 }
 
 # settle_marker <jobid> <sent|failed> <verdict>
@@ -743,7 +774,14 @@ cmd_send_finish() {
     # timeout x retries, and a reaper reading an absent marker during that window is
     # exactly how a duplicate happened.
     if [ -n "$jid" ]; then
-        job_lock "$jid" 0 || { note "job $jid is already being reported by someone else"; return 0; }
+        job_lock "$jid" 0
+        case $? in
+            0) ;;
+            1) note "job $jid is already being reported by someone else"; return 0 ;;
+            # Cannot coordinate at all. The reaper is the backstop and may duplicate this,
+            # but a duplicate is recoverable and silence is not.
+            *) warn "delivering job $jid without coordination" ;;
+        esac
         if [ "$(marker_status "$jid" 2>/dev/null)" = sent ]; then
             note "job $jid was already delivered"
             job_unlock "$jid"; return 0
@@ -819,10 +857,16 @@ cmd_reap() {
     # Take the same lock the hook takes. Reading the marker without it was the remaining
     # half of the duplicate-delivery race: both senders could observe "no marker" and
     # both proceed. Wait, because the hook may legitimately be mid-delivery.
-    job_lock "$jobid" 120 || {
-        warn "another sender holds the delivery lock for job $jobid; not duplicating it"
-        return 0
-    }
+    # Wait longer than LOCK_STALE_SECS, so a lock orphaned by a SIGKILLed hook is stolen
+    # here rather than outliving every actor that could reclaim it.
+    job_lock "$jobid" 300
+    case $? in
+        0) ;;
+        # Both remaining cases mean we could not coordinate. Reporting anyway risks a
+        # duplicate; NOT reporting risks the silence this whole job exists to prevent.
+        1) warn "delivery lock for job $jobid still held after 300s — reporting anyway" ;;
+        *) warn "reporting job $jobid without coordination" ;;
+    esac
 
     local st vd
     st=$(marker_status "$jobid" 2>/dev/null || true)
@@ -873,7 +917,7 @@ reap_fallback() {
     should_notify end || should_notify fail || return 1
 
     # The fallback is a delivery too, so it takes the same lock as every other sender.
-    job_lock "$jobid" 60 || { warn "another sender holds the lock for job $jobid"; return 0; }
+    job_lock "$jobid" 180 || warn "could not take the delivery lock for job $jobid — reporting anyway"
 
     local st
     st=$(marker_status "$jobid" 2>/dev/null || true)

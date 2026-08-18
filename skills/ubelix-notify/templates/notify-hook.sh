@@ -65,8 +65,13 @@ else
         local sig="$1" line
         line=$(trap -p "$sig" 2>/dev/null) || return 0
         [ -n "$line" ] || return 0
+        # bash prints:  trap -- 'body' SIGTERM
+        # Note SIGTERM, not TERM — it canonicalises the name. Stripping the literal
+        # argument we were given left "body' SIGTERM", which then failed to eval, so
+        # TERM and USR1 handlers were silently discarded while EXIT (printed as plain
+        # "EXIT") worked. Drop the last whitespace-delimited token instead of guessing.
         line=${line#trap -- }
-        line=${line% "$sig"}
+        line=${line% *}
         # strip the outer single quotes and un-escape the embedded ones
         line=${line#\'}
         line=${line%\'}
@@ -117,6 +122,10 @@ else
         [ "${_ubn_sent}" = 1 ] || { _ubn_sent=1
             "$UBELIX_NOTIFY_BIN" finish "signal-TERM" --quiet >/dev/null 2>&1 || true; }
         _ubn_run_prev 143 "${_UBN_PREV_TERM:-}"
+        # We are about to clear the EXIT trap and die from the signal, so the job's own
+        # EXIT handler would never run — losing exactly the checkpoint/cleanup work this
+        # composition exists to preserve. Run it here, before standing down.
+        _ubn_run_prev 143 "${_UBN_PREV_EXIT:-}"
         trap - TERM EXIT
         kill -s TERM $$ 2>/dev/null || true
     }

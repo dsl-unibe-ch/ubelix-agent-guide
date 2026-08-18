@@ -115,9 +115,13 @@ so the hook reports and re-raises it, and the recorded exit status stays a truth
 
 ### It composes with your own traps
 
-Sourcing the hook does not replace an existing `EXIT`, `TERM` or `USR1` handler — yours
-runs first, then the notification. Sourcing it twice is a no-op. Your checkpointing keeps
-working.
+Sourcing the hook does not replace an existing `EXIT`, `TERM` or `USR1` handler. The
+notification is sent first — a conventional `rc=$?; cleanup; exit "$rc"` handler *exits*,
+so anything sequenced after it would never run — and your handler then runs with `$?`
+restored to the job's real status, so your exit code survives intact. On `TERM` the hook
+also runs your `EXIT` handler before standing down, because it clears that trap in order
+to re-raise the signal and your checkpointing would otherwise be skipped. Sourcing twice
+is a no-op.
 
 ## Your config is a snapshot, so check it
 
