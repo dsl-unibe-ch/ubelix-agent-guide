@@ -148,7 +148,7 @@ echo "== helpers are actually wired up =="
 calls() { sed 's/#.*//' "$TMP/lib.sh" | grep -c "[^a-z_]$1\b"; }
 for fn in slurm_elapsed_secs secs_to_human state_verdict is_terminal_state \
           should_notify array_allows html_escape step_maxrss marker_status \
-          marker_verdict job_lock job_unlock settle_marker worst_state job_shape \
+          marker_verdict settle_marker worst_state job_shape \
           alloc_rows overall_state; do
     n=$(calls "$fn")
     if [ "${n:-0}" -ge 1 ]; then ok; else bad "$fn has no caller" ">=1 call" "$n"; fi
@@ -159,33 +159,6 @@ is "angle brackets"  "&lt;b&gt;"        "$(printf '<b>' | html_escape)"
 is "ampersand"       "a &amp; b"        "$(printf 'a & b' | html_escape)"
 # Order matters: escaping & after < would double-escape into &amp;lt;
 is "no double escape" "&lt;a&gt; &amp;" "$(printf '<a> &' | html_escape)"
-
-echo "== marker protocol (hook vs reaper deduplication) =="
-rm -rf "$UBELIX_NOTIFY_STATE"
-is "marker path"            "$UBELIX_NOTIFY_STATE/555.done" "$(marker 555)"
-is "nothing claimed yet"    ""    "$(marker_status 555)"
-
-# The lock must be atomic AND every delivery path must take it. Guarding only the hook
-# left the reaper reading the marker unguarded, so both could observe "nothing sent yet"
-# and both deliver.
-job_lock 555 0
-is "first lock wins"        "0"   "$?"
-job_lock 555 0 2>/dev/null
-is "second lock is refused" "1"   "$?"
-job_unlock 555
-job_lock 555 0
-is "lock reusable after unlock" "0" "$?"
-job_unlock 555
-
-settle_marker 555 sent ok
-is "settled status"         "sent" "$(marker_status 555)"
-is "settled verdict"        "ok"   "$(marker_verdict 555)"
-
-# A FAILED delivery must not silence the other party: the reaper is the last path to the
-# user once the job's shell is gone. This is the regression that mattered most.
-settle_marker 555 failed bad
-is "failure is recorded"    "failed" "$(marker_status 555)"
-is "failure keeps verdict"  "bad"    "$(marker_verdict 555)"
 
 echo "== worst_state ranking (an array is only OK if all of it is OK) =="
 rank_of() {
@@ -280,61 +253,34 @@ CONF=/tmp/notify.conf
 is "node-local config rejected"   "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
 CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
 
-echo "== lock ownership: a released lock must be OUR lock =="
+echo "== marker protocol: advisory, monotonic, nobody deletes anyone else's =="
 rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
-# rm -rf by job id alone let a slow original owner delete the REPLACEMENT lock that a
-# stealer had already created, handing the critical section to a third party.
-job_lock 888 0
-tok_a="$_HELD_TOKEN"
-# Simulate B stealing and installing its own lock while A still thinks it holds one.
-rm -rf "$UBELIX_NOTIFY_STATE/888.lock"
-mkdir -p "$UBELIX_NOTIFY_STATE/888.lock"; echo "B-token" > "$UBELIX_NOTIFY_STATE/888.lock/token"
-_HELD_TOKEN="$tok_a"                 # A is still holding its stale belief
-job_unlock 888                        # A releases — must NOT remove B's lock
-is "A cannot release B's lock" "B-token" "$(cat "$UBELIX_NOTIFY_STATE/888.lock/token" 2>/dev/null)"
-rm -rf "$UBELIX_NOTIFY_STATE/888.lock"
+# There is no lock any more. Four rounds of review showed a shared-filesystem lock cannot
+# be made ownership-safe without fencing tokens, and every fix produced a new generation
+# defect. The invariant that matters is not "exactly one message" but "never silence".
+is "no lock helpers remain" "0" "$(grep -c 'job_lock\|job_unlock\|_HELD_TOKEN' "$TMP/lib.sh")"
 
-echo "== an orphaned lock must not outlive the actors that can reclaim it =="
-# A hook SIGKILLed mid-delivery leaves a lock nobody releases. If staleness exceeds every
-# caller's patience, the reaper gives up and the job is never reported at all.
-is "staleness is below the reaper's wait" "yes" \
-   "$([ "$LOCK_STALE_SECS" -lt 300 ] && echo yes || echo no)"
-is "staleness is above a healthy hold"    "yes" \
-   "$([ "$LOCK_STALE_SECS" -gt 60 ] && echo yes || echo no)"
-# An aged orphan is actually stolen, not waited on forever.
-mkdir -p "$UBELIX_NOTIFY_STATE/889.lock"; echo "dead-holder" > "$UBELIX_NOTIFY_STATE/889.lock/token"
-touch -d "-10 minutes" "$UBELIX_NOTIFY_STATE/889.lock"
-job_lock 889 0 2>/dev/null
-is "stale lock is stolen"        "0" "$?"
-is "stealer owns it afterwards"  "$_HELD_TOKEN" "$(cat "$UBELIX_NOTIFY_STATE/889.lock/token" 2>/dev/null)"
-job_unlock 889
+settle_marker 901 inflight ok
+is "in-flight is visible"   "inflight" "$(marker_status 901)"
+settle_marker 901 sent ok
+is "settles to sent"        "sent"     "$(marker_status 901)"
+is "verdict is kept"        "ok"       "$(marker_verdict 901)"
+settle_marker 902 failed bad
+is "failure is recorded"    "failed"   "$(marker_status 902)"
+is "failed keeps verdict"   "bad"      "$(marker_verdict 902)"
 
-echo "== an unusable state dir must not look like a successful lock =="
-# Returning 0 here meant both senders believed they were alone in the critical section.
-_saved_state="$UBELIX_NOTIFY_STATE"
-UBELIX_NOTIFY_STATE=/proc/cannot/create/this; STATE_DIR="$UBELIX_NOTIFY_STATE"
-job_lock 890 0 2>/dev/null
-is "unusable state dir is not 0" "2" "$?"
-UBELIX_NOTIFY_STATE="$_saved_state"; STATE_DIR="$_saved_state"
+# The whole point of recording failure: the reaper must still speak when the hook could
+# not. Silence on a failed send is the one outcome that is never acceptable.
+is "failed is not sent"     "yes" "$([ "$(marker_status 902)" != sent ] && echo yes || echo no)"
 
-echo "== concurrent senders: exactly one delivery =="
-# The primitive lock test proves job_lock is atomic; it does NOT prove every delivery
-# path takes it. Race N senders through the same critical section and count winners.
-rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
-race_one() {
-    if job_lock 777 0 2>/dev/null; then
-        [ "$(marker_status 777 2>/dev/null)" = sent ] && { job_unlock 777; return 0; }
-        sleep 0.2                       # widen the window a real delivery would occupy
-        echo "SENT" >> "$TMP/race.log"
-        settle_marker 777 sent ok
-        job_unlock 777
-    fi
-    return 0
-}
-: > "$TMP/race.log"
-for _ in 1 2 3 4 5 6 7 8; do ( race_one ) & done
-wait
-is "8 racing senders deliver once" "1" "$(grep -c SENT "$TMP/race.log")"
+echo "== a duplicate is the accepted cost; silence is not =="
+# With no mutual exclusion, two senders that both observe no completed marker will both
+# deliver. That is deliberate. What must NOT happen is both staying quiet.
+for st in "" inflight failed; do
+    [ -n "$st" ] && settle_marker 903 "$st" bad || rm -f "$(marker 903)"
+    got=$(marker_status 903 2>/dev/null || true)
+    if [ "$got" != sent ]; then ok; else bad "state '$st' must not suppress" "not sent" "$got"; fi
+done
 
 echo "== heterogeneous and array jobs are judged on the WORST part =="
 # cmd_reap took its state from `head -1`, so a het job whose FIRST component succeeded

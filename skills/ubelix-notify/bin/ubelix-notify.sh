@@ -56,16 +56,8 @@ LOG_BUDGET=2400
 # Any temp file holding the token is registered here and removed on EXIT and on every
 # signal. Removing it only after curl returns leaves it behind on Ctrl-C.
 _TMPFILES=()
-_HELD_LOCK=""
-_HELD_TOKEN=""
 # shellcheck disable=SC2317
-_ubn_cleanup() {
-    [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null
-    # Never leave a delivery lock behind on an interrupt: it would silence this job's
-    # notification for ten minutes until the staleness check breaks it.
-    [ -n "$_HELD_LOCK" ] && rm -rf "$_HELD_LOCK" 2>/dev/null
-    return 0
-}
+_ubn_cleanup() { [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null; return 0; }
 trap _ubn_cleanup EXIT HUP INT TERM
 
 # tg_api <token> <method> [curl args...] — the token goes in a 0600 --config file, never
@@ -174,7 +166,8 @@ validate_config() {
 
     wall=$(slurm_elapsed_secs "$(c reaper_time)")
     poll=$(c reap_wait); case "$poll" in ''|*[!0-9]*) poll=300 ;; esac
-    if [ "${wall:--1}" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 150)) ]; then
+    # poll (reap_wait) + the 60s in-flight wait + curl retries (~50s), plus slack.
+    if [ "${wall:--1}" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 240)) ]; then
         warn "reaper_time=$(c reaper_time) leaves no room for reap_wait=${poll}s"
         warn "  the reaper is killed mid-wait and the safety net silently does nothing"
         warn "  fix: set reaper_time=00:15:00 in $CONF"
@@ -348,85 +341,17 @@ deliver() {
 
 marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 
-# The marker is a two-phase claim, not a flag, and it holds "<status>\t<verdict>":
+# The marker records what happened, and holds "<status>\t<verdict>":
 #
-#   inflight  someone is delivering right now
+#   inflight  a sender is delivering right now (advisory only — not a claim)
 #   sent      delivered successfully — the other party should stay quiet
 #   failed    delivery was attempted and failed — the other party SHOULD send
 #
 # Recording only "reported" was wrong twice over: a failed send silenced the reaper (the
-# one path left that could still reach the user), and both parties could pass the check
-# before either wrote, producing two messages.
+# one path left that could still reach the user), and it could not distinguish a delivery
+# in progress from one that never started.
 
-# A claim on the MARKER was not enough: only the hook took one, while the reaper read
-# the marker and delivered without it. Two senders that both saw no marker both sent.
-# The critical section — decide, deliver, record — is now guarded by one lock that every
-# delivery path takes, hook and reaper alike.
-#
-# mkdir is the atomic primitive here: it either creates the directory or fails, with no
-# window in between, and that holds across nodes on the shared filesystem.
-#
-# Staleness must be SHORTER than the shortest caller's patience, or a lock orphaned by a
-# SIGKILLed hook outlives every actor able to reclaim it and the job is never reported.
-# A live holder only holds this across one delivery (timeout x retries, ~45s), so two
-# minutes is comfortably above a healthy hold and well below the reaper's 300s wait.
-LOCK_STALE_SECS=120
-
-_lock_token() {
-    printf '%s.%s.%s' "$(hostname -s 2>/dev/null || echo n)" "$$" "$(date +%s%N)"
-}
-
-# job_lock <jobid> [max_wait_secs]
-#   0 = acquired, 1 = someone else holds it, 2 = cannot coordinate at all
-job_lock() {
-    local jobid="$1" maxw="${2:-0}" d waited=0 tok now age
-    if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
-        # Returning success here meant callers believed they held a lock that did not
-        # exist, and both senders proceeded into the critical section thinking they were
-        # alone. Say so instead, and let the caller decide.
-        warn "cannot create $STATE_DIR — deliveries are UNCOORDINATED"
-        return 2
-    fi
-    d="$STATE_DIR/$jobid.lock"
-    tok=$(_lock_token)
-    while :; do
-        if mkdir "$d" 2>/dev/null; then
-            printf '%s\n' "$tok" > "$d/token" 2>/dev/null || true
-            _HELD_LOCK="$d"; _HELD_TOKEN="$tok"
-            return 0
-        fi
-        now=$(date +%s)
-        age=$(( now - $(stat -c %Y "$d" 2>/dev/null || echo "$now") ))
-        if [ "$age" -gt "$LOCK_STALE_SECS" ]; then
-            # Steal by atomic RENAME, never by rm. Two reclaimers racing on rm -rf could
-            # both proceed, and a slow original owner could later delete the replacement
-            # lock out from under a third party. Exactly one mv of a given source wins.
-            if mv "$d" "$d.dead.$tok" 2>/dev/null; then
-                rm -rf "$d.dead.$tok" 2>/dev/null || true
-                warn "broke a stale delivery lock for job $jobid (held ${age}s)"
-            fi
-            continue
-        fi
-        [ "$waited" -ge "$maxw" ] && return 1
-        sleep 2; waited=$((waited + 2))
-    done
-}
-
-# Release only a lock we still hold. After a steal the directory belongs to someone else,
-# and deleting it would hand the critical section to a third party while its real owner
-# was still inside.
-job_unlock() {
-    local jobid="${1:-}" d
-    [ -n "$jobid" ] || return 0
-    d="$STATE_DIR/$jobid.lock"
-    if [ -n "${_HELD_TOKEN:-}" ] && [ -f "$d/token" ] &&
-       [ "$(cat "$d/token" 2>/dev/null)" = "$_HELD_TOKEN" ]; then
-        rm -rf "$d" 2>/dev/null || true
-    fi
-    _HELD_LOCK=""; _HELD_TOKEN=""
-}
-
-# settle_marker <jobid> <sent|failed> <verdict>
+# settle_marker <jobid> <inflight|sent|failed> <verdict>
 settle_marker() {
     mkdir -p "$STATE_DIR" 2>/dev/null || return 0
     printf '%s\t%s\n' "$2" "$3" > "$(marker "$1")" 2>/dev/null || true
@@ -440,12 +365,24 @@ marker_field() {
 marker_status()  { marker_field "$1" 1; }
 marker_verdict() { marker_field "$1" 2; }
 
+# There is deliberately NO lock here.
+#
+# Four review rounds went into making a shared-filesystem lock correct, and each fix
+# produced a new ownership or generation defect: a stale-lock steal cannot be made
+# linearizable without fencing tokens, so a released lock can always turn out to be a
+# successor's lock. Mutual exclusion was never the point — it was only ever an
+# optimisation to avoid a duplicate message.
+#
+# So the marker is now advisory and monotonic: inflight -> sent|failed. Nobody deletes
+# anybody else's marker (prune_markers ages them out), nobody claims exclusivity, and a
+# race produces at worst one extra message. That trade is the right way round, because
+# the invariant that matters is: coordination failure must never become silence.
+
 # Keep the marker directory from becoming an inode problem in $HOME.
 prune_markers() {
     [ -d "$STATE_DIR" ] || return 0
     find "$STATE_DIR" -maxdepth 1 -name '*.done' -mtime +7 -delete 2>/dev/null || true
     find "$STATE_DIR" -maxdepth 1 -name 'reaper-*.err' -mtime +7 -delete 2>/dev/null || true
-    find "$STATE_DIR" -maxdepth 1 -name '*.lock' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
 }
 
 # --------------------------------------------------------------- message bodies
@@ -774,18 +711,12 @@ cmd_send_finish() {
     # timeout x retries, and a reaper reading an absent marker during that window is
     # exactly how a duplicate happened.
     if [ -n "$jid" ]; then
-        job_lock "$jid" 0
-        case $? in
-            0) ;;
-            1) note "job $jid is already being reported by someone else"; return 0 ;;
-            # Cannot coordinate at all. The reaper is the backstop and may duplicate this,
-            # but a duplicate is recoverable and silence is not.
-            *) warn "delivering job $jid without coordination" ;;
-        esac
         if [ "$(marker_status "$jid" 2>/dev/null)" = sent ]; then
             note "job $jid was already delivered"
-            job_unlock "$jid"; return 0
+            return 0
         fi
+        # Advisory only: it tells the reaper a delivery is under way, it does not stop
+        # one. If both send anyway, the user gets a duplicate — which is the trade.
         settle_marker "$jid" inflight "$verdict"
     fi
 
@@ -800,7 +731,6 @@ cmd_send_finish() {
     if [ -n "$jid" ]; then
         if [ "$rc" -eq 0 ]; then settle_marker "$jid" sent "$verdict"
         else                    settle_marker "$jid" failed "$verdict"; fi
-        job_unlock "$jid"
     fi
     return $rc
 }
@@ -857,39 +787,34 @@ cmd_reap() {
     # Take the same lock the hook takes. Reading the marker without it was the remaining
     # half of the duplicate-delivery race: both senders could observe "no marker" and
     # both proceed. Wait, because the hook may legitimately be mid-delivery.
-    # Wait longer than LOCK_STALE_SECS, so a lock orphaned by a SIGKILLed hook is stolen
-    # here rather than outliving every actor that could reclaim it.
-    job_lock "$jobid" 300
-    case $? in
-        0) ;;
-        # Both remaining cases mean we could not coordinate. Reporting anyway risks a
-        # duplicate; NOT reporting risks the silence this whole job exists to prevent.
-        1) warn "delivery lock for job $jobid still held after 300s — reporting anyway" ;;
-        *) warn "reporting job $jobid without coordination" ;;
-    esac
-
-    local st vd
+    # Give a delivery that is genuinely under way a chance to finish, so the common case
+    # does not produce two messages. This is a bounded wait, not a claim: if it never
+    # settles we report anyway rather than inherit the silence of a sender that died.
+    local st vd spun=0
     st=$(marker_status "$jobid" 2>/dev/null || true)
     vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+    while [ "$st" = inflight ] && [ "$spun" -lt 60 ]; do
+        sleep 5; spun=$((spun + 5))
+        st=$(marker_status "$jobid" 2>/dev/null || true)
+        vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+    done
 
     case "$st" in
         sent)
             if [ "$vd" = "$sev" ]; then
                 note "hook already delivered job $jobid as $vd — nothing to add"
-                rm -f "$(marker "$jobid")"
-                job_unlock "$jobid"
                 return 0
             fi
             note "hook delivered '$vd', sacct says '$state' — sending a correction" ;;
         failed)
             note "the hook could not deliver job $jobid — reporting it here instead" ;;
         inflight)
-            note "the hook claimed job $jobid but never settled — assuming it died" ;;
+            note "job $jobid was still marked in-flight after ${spun}s — assuming that sender died" ;;
         *)  : ;;
     esac
 
     if ! should_notify end && ! should_notify fail; then
-        note "end notifications are off"; job_unlock "$jobid"; return 0
+        note "end notifications are off"; return 0
     fi
     settle_marker "$jobid" inflight "$sev"
 
@@ -898,13 +823,10 @@ cmd_reap() {
     deliver "job $jobid ${word}" "$f"
     local rc=$?
     rm -f "$f"
-    if [ "$rc" -eq 0 ]; then
-        rm -f "$(marker "$jobid")"
-    else
-        # Leave evidence behind rather than a clean slate we would misread next time.
-        settle_marker "$jobid" failed "$sev"
-    fi
-    job_unlock "$jobid"
+    # Record the outcome rather than deleting the marker: nobody removes anybody else's
+    # state any more, and prune_markers ages these out.
+    if [ "$rc" -eq 0 ]; then settle_marker "$jobid" sent "$sev"
+    else                     settle_marker "$jobid" failed "$sev"; fi
     prune_markers
     return $rc
 }
@@ -917,18 +839,14 @@ reap_fallback() {
     should_notify end || should_notify fail || return 1
 
     # The fallback is a delivery too, so it takes the same lock as every other sender.
-    job_lock "$jobid" 180 || warn "could not take the delivery lock for job $jobid — reporting anyway"
-
     local st
     st=$(marker_status "$jobid" 2>/dev/null || true)
     if [ "$st" = sent ]; then
         note "the hook already reported it; not adding an accounting warning"
-        rm -f "$(marker "$jobid")"
-        job_unlock "$jobid"
         return 0
     fi
 
-    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || { job_unlock "$jobid"; return 1; }
+    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || return 1
     {
         printf '\xe2\x9d\x93 <b>job %s</b> ended, outcome unknown\n' "$jobid"
         printf 'Slurm accounting did not report a final state within %ss.\n' "$waited"
@@ -939,7 +857,6 @@ reap_fallback() {
     local rc=$?
     rm -f "$f"
     [ "$rc" -eq 0 ] && settle_marker "$jobid" sent unknown
-    job_unlock "$jobid"
     return $rc
 }
 
@@ -968,7 +885,7 @@ arm_reaper() {
     local wall poll
     wall=$(slurm_elapsed_secs "$(c reaper_time)")
     poll=$(c reap_wait); case "$poll" in ''|*[!0-9]*) poll=300 ;; esac
-    if [ "$wall" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 150)) ]; then
+    if [ "$wall" -ge 0 ] 2>/dev/null && [ "$wall" -lt $((poll + 240)) ]; then
         warn "reaper_time ($(c reaper_time)) leaves no room for reap_wait (${poll}s)"
         warn "the reaper would be killed before it could report — raise reaper_time"
     fi
