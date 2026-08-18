@@ -392,7 +392,8 @@ marker_verdict() { marker_field "$1" 2 "${2:-}"; }
 # successor's lock. Mutual exclusion was never the point — it was only ever an
 # optimisation to avoid a duplicate message.
 #
-# So the marker is now advisory and monotonic: inflight -> sent|failed. Nobody deletes
+# So the marker is advisory and records the last observed delivery state (inflight ->
+# sent|failed; a later requeue attempt legitimately supersedes an earlier one). Nobody deletes
 # anybody else's marker (prune_markers ages them out), nobody claims exclusivity, and a
 # race produces at worst one extra message. That trade is the right way round, because
 # the invariant that matters is: coordination failure must never become silence.
