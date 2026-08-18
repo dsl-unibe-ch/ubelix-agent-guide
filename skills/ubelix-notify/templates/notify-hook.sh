@@ -76,9 +76,13 @@ else
     _UBN_PREV_TERM=$(_ubn_prev TERM)
     _UBN_PREV_USR1=$(_ubn_prev USR1)
 
+    # Run the job's own handler with $? restored to the status the trap was entered
+    # with. A conventional handler is `rc=$?; cleanup; exit "$rc"` — if it sees our
+    # notifier's status instead of the job's, it silently rewrites the job's exit code.
     _ubn_run_prev() {
-        [ -n "${1:-}" ] || return 0
-        eval "$1" || true
+        local rc="$1" body="${2:-}"
+        [ -n "$body" ] || return 0
+        eval "( exit $rc ); $body" || true
     }
 
     # Guard against double-firing: the EXIT trap runs after a signal trap has already
@@ -93,20 +97,26 @@ else
     }
 
     # $? must be captured on the very first line: anything else overwrites it.
+    #
+    # Order is deliberate: notify FIRST, then hand over. The conventional cleanup handler
+    # ends in `exit "$rc"`, and anything sequenced after it here would simply never run —
+    # which cost both the notification and the job's real exit status.
     _ubn_on_exit() {
         local rc=$?
-        _ubn_run_prev "${_UBN_PREV_EXIT:-}"
+        set +e            # bookkeeping must never abort the shell's own exit path
         _ubn_finish "$rc"
-        return 0
+        _ubn_run_prev "$rc" "${_UBN_PREV_EXIT:-}"
+        return "$rc"
     }
 
     # SIGTERM is terminal: Slurm is about to kill this job (time limit, or preemption).
     # Report the end, then re-raise so the job's own cleanup and Slurm's accounting see
     # the signal they expect and the recorded exit status stays truthful (143).
     _ubn_on_term() {
-        _ubn_run_prev "${_UBN_PREV_TERM:-}"
+        set +e
         [ "${_ubn_sent}" = 1 ] || { _ubn_sent=1
             "$UBELIX_NOTIFY_BIN" finish "signal-TERM" --quiet >/dev/null 2>&1 || true; }
+        _ubn_run_prev 143 "${_UBN_PREV_TERM:-}"
         trap - TERM EXIT
         kill -s TERM $$ 2>/dev/null || true
     }
@@ -116,8 +126,9 @@ else
     # 138, so re-raising it here would kill the job early. Report a warning and carry on;
     # the job keeps running and the real end is still reported by the EXIT trap.
     _ubn_on_usr1() {
-        _ubn_run_prev "${_UBN_PREV_USR1:-}"
+        local rc=$?
         "$UBELIX_NOTIFY_BIN" warn USR1 --quiet >/dev/null 2>&1 || true
+        _ubn_run_prev "$rc" "${_UBN_PREV_USR1:-}"
         return 0
     }
 

@@ -148,7 +148,8 @@ echo "== helpers are actually wired up =="
 calls() { sed 's/#.*//' "$TMP/lib.sh" | grep -c "[^a-z_]$1\b"; }
 for fn in slurm_elapsed_secs secs_to_human state_verdict is_terminal_state \
           should_notify array_allows html_escape step_maxrss marker_status \
-          marker_verdict claim_marker settle_marker worst_state job_shape alloc_rows; do
+          marker_verdict job_lock job_unlock settle_marker worst_state job_shape \
+          alloc_rows overall_state; do
     n=$(calls "$fn")
     if [ "${n:-0}" -ge 1 ]; then ok; else bad "$fn has no caller" ">=1 call" "$n"; fi
 done
@@ -164,14 +165,17 @@ rm -rf "$UBELIX_NOTIFY_STATE"
 is "marker path"            "$UBELIX_NOTIFY_STATE/555.done" "$(marker 555)"
 is "nothing claimed yet"    ""    "$(marker_status 555)"
 
-# The claim must be atomic: whoever wins it owns delivery, and a second claimant must be
-# told no. Recording only "reported" allowed hook and reaper to both pass the check
-# before either had written anything, which sent the user two messages.
-claim_marker 555 ok
-is "first claim wins"       "0"   "$?"
-is "claim is in flight"     "inflight" "$(marker_status 555)"
-claim_marker 555 ok 2>/dev/null
-is "second claim is refused" "1"  "$?"
+# The lock must be atomic AND every delivery path must take it. Guarding only the hook
+# left the reaper reading the marker unguarded, so both could observe "nothing sent yet"
+# and both deliver.
+job_lock 555 0
+is "first lock wins"        "0"   "$?"
+job_lock 555 0 2>/dev/null
+is "second lock is refused" "1"   "$?"
+job_unlock 555
+job_lock 555 0
+is "lock reusable after unlock" "0" "$?"
+job_unlock 555
 
 settle_marker 555 sent ok
 is "settled status"         "sent" "$(marker_status 555)"
@@ -246,6 +250,57 @@ is "failing job keeps its code" "42" "$?"
 env -u UBELIX_NOTIFY_BIN HOME=/nonexistent PATH=/usr/bin:/bin "$TMP/job.sh" >/dev/null 2>&1
 is "missing command is survivable" "0" "$?"
 
+echo "== concurrent senders: exactly one delivery =="
+# The primitive lock test proves job_lock is atomic; it does NOT prove every delivery
+# path takes it. Race N senders through the same critical section and count winners.
+rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
+race_one() {
+    if job_lock 777 0 2>/dev/null; then
+        [ "$(marker_status 777 2>/dev/null)" = sent ] && { job_unlock 777; return 0; }
+        sleep 0.2                       # widen the window a real delivery would occupy
+        echo "SENT" >> "$TMP/race.log"
+        settle_marker 777 sent ok
+        job_unlock 777
+    fi
+    return 0
+}
+: > "$TMP/race.log"
+for _ in 1 2 3 4 5 6 7 8; do ( race_one ) & done
+wait
+is "8 racing senders deliver once" "1" "$(grep -c SENT "$TMP/race.log")"
+
+echo "== heterogeneous and array jobs are judged on the WORST part =="
+# cmd_reap took its state from `head -1`, so a het job whose FIRST component succeeded
+# was called a success even when a later component failed — and a "sent ok" marker then
+# matched, so no correction was ever sent.
+fake_sacct() {   # emit rows, newest logic mirrors overall_state's input
+    printf '%s\n' "$@" | sed 's/ by .*//; s/+$//; /^$/d'
+}
+agg() {
+    local rows; rows=$(fake_sacct "$@")
+    local r
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        if ! is_terminal_state "$r"; then printf '%s' "$r"; return 0; fi
+    done <<< "$rows"
+    printf '%s\n' "$rows" | awk '
+        function rank(s) {
+            if (s == "OUT_OF_MEMORY" || s == "FAILED" || s == "NODE_FAIL" ||
+                s == "BOOT_FAIL"     || s == "TIMEOUT" || s == "DEADLINE") return 3
+            if (s == "CANCELLED" || s == "PREEMPTED" || s == "REVOKED")    return 2
+            if (s == "COMPLETED")                                          return 1
+            return 2
+        }
+        { r = rank($0); if (r > best) { best = r; s = $0 } }
+        END { if (s != "") print s }'
+}
+is "het: first ok, second failed" "FAILED"    "$(agg COMPLETED FAILED)"
+is "array: one OOM among many"    "OUT_OF_MEMORY" "$(agg COMPLETED COMPLETED OUT_OF_MEMORY COMPLETED)"
+is "all good stays good"          "COMPLETED" "$(agg COMPLETED COMPLETED)"
+# Polling must keep waiting while ANY part is still alive, even if the first is done.
+is "still running blocks polling" "RUNNING"   "$(agg COMPLETED RUNNING)"
+is "pending blocks polling"       "PENDING"   "$(agg COMPLETED PENDING COMPLETED)"
+
 echo "== the reaper must outlive its own polling =="
 # reap_wait == reaper_time meant the companion job was killed mid-poll and never sent
 # the "outcome unknown" fallback — reintroducing the silence that fallback exists to
@@ -291,6 +346,30 @@ echo "== hook composes with the job's own traps =="
 mk_job 'true'
 sed -i 's|^source |trap "echo MYCLEANUP" EXIT\nsource |' "$TMP/sig.sh"
 is "existing EXIT trap survives" "MYCLEANUP" "$("$TMP/sig.sh" 2>/dev/null)"
+
+# The conventional handler is `rc=$?; cleanup; exit "$rc"` — it READS the status and
+# RE-EXITS. Composing naively broke both halves: it saw our notifier's status instead of
+# the job's (rewriting exit 42 to 0), and its exit ran before the notification was sent.
+# A trap that neither inspects $? nor exits cannot detect either fault.
+cat > "$TMP/status.sh" <<EOF
+#!/bin/bash
+set -euo pipefail
+export UBELIX_NOTIFY_CONF="$TMP/a.conf"
+export UBELIX_NOTIFY_STATE="$TMP/state2"
+export UBELIX_NOTIFY_BIN="$NOTIFY"
+export SLURM_JOB_ID=99777 SLURM_JOB_NAME=statustest
+cleanup() { rc=\$?; echo "SAW=\$rc"; exit "\$rc"; }
+trap cleanup EXIT
+source "$REPO/skills/ubelix-notify/templates/notify-hook.sh"
+exit 42
+EOF
+chmod +x "$TMP/status.sh"
+rm -rf "$TMP/state2"
+out=$("$TMP/status.sh" 2>/dev/null); rc=$?
+is "prior handler sees the real status" "SAW=42" "$out"
+is "job exit status is preserved"       "42"     "$rc"
+# ...and the notification still happened, despite the handler exiting.
+is "FINISH still delivered"  "1" "$(ls "$TMP/state2"/99777.done 2>/dev/null | wc -l)"
 
 # Sourcing twice must not send START twice nor stack traps.
 mk_job 'true'

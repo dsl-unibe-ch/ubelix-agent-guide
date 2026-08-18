@@ -56,8 +56,15 @@ LOG_BUDGET=2400
 # Any temp file holding the token is registered here and removed on EXIT and on every
 # signal. Removing it only after curl returns leaves it behind on Ctrl-C.
 _TMPFILES=()
+_HELD_LOCK=""
 # shellcheck disable=SC2317
-_ubn_cleanup() { [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null; return 0; }
+_ubn_cleanup() {
+    [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null
+    # Never leave a delivery lock behind on an interrupt: it would silence this job's
+    # notification for ten minutes until the staleness check breaks it.
+    [ -n "$_HELD_LOCK" ] && rm -rf "$_HELD_LOCK" 2>/dev/null
+    return 0
+}
 trap _ubn_cleanup EXIT HUP INT TERM
 
 # tg_api <token> <method> [curl args...] — the token goes in a 0600 --config file, never
@@ -316,16 +323,42 @@ marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 # one path left that could still reach the user), and both parties could pass the check
 # before either wrote, producing two messages.
 
-# claim_marker <jobid> <verdict> — atomic. Exit 0 means we own the delivery.
-claim_marker() {
-    local jobid="$1" verdict="$2" f
-    mkdir -p "$STATE_DIR" 2>/dev/null || return 0   # no state dir: proceed unclaimed
-    f=$(marker "$jobid")
-    # set -C makes the redirect O_EXCL, so exactly one writer can win the race.
-    if ( set -o noclobber; printf 'inflight\t%s\n' "$verdict" >"$f" ) 2>/dev/null; then
-        return 0
-    fi
-    return 1
+# A claim on the MARKER was not enough: only the hook took one, while the reaper read
+# the marker and delivered without it. Two senders that both saw no marker both sent.
+# The critical section — decide, deliver, record — is now guarded by one lock that every
+# delivery path takes, hook and reaper alike.
+#
+# mkdir is the atomic primitive here: it either creates the directory or fails, with no
+# window in between, and that holds across nodes on the shared filesystem.
+#
+# job_lock <jobid> [max_wait_secs]  — exit 0 means we own delivery for this job.
+job_lock() {
+    local jobid="$1" maxw="${2:-0}" d waited=0
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0    # no state dir: proceed unlocked
+    d="$STATE_DIR/$jobid.lock"
+    while :; do
+        if mkdir "$d" 2>/dev/null; then
+            _HELD_LOCK="$d"
+            printf '%s %s\n' "$$" "$(hostname -s 2>/dev/null || echo '?')" \
+                > "$d/owner" 2>/dev/null || true
+            return 0
+        fi
+        # A holder that was SIGKILLed never releases. Break a lock that is clearly dead
+        # rather than letting one dead sender silence every later one.
+        if [ -n "$(find "$d" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+            warn "breaking a stale delivery lock for job $jobid"
+            rm -rf "$d" 2>/dev/null || true
+            continue
+        fi
+        [ "$waited" -ge "$maxw" ] && return 1
+        sleep 2; waited=$((waited + 2))
+    done
+}
+
+job_unlock() {
+    [ -n "${1:-}" ] || return 0
+    rm -rf "$STATE_DIR/$1.lock" 2>/dev/null || true
+    _HELD_LOCK=""
 }
 
 # settle_marker <jobid> <sent|failed> <verdict>
@@ -347,6 +380,7 @@ prune_markers() {
     [ -d "$STATE_DIR" ] || return 0
     find "$STATE_DIR" -maxdepth 1 -name '*.done' -mtime +7 -delete 2>/dev/null || true
     find "$STATE_DIR" -maxdepth 1 -name 'reaper-*.err' -mtime +7 -delete 2>/dev/null || true
+    find "$STATE_DIR" -maxdepth 1 -name '*.lock' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
 }
 
 # --------------------------------------------------------------- message bodies
@@ -562,6 +596,24 @@ sacct_row() {
 
 sacct_state() { sacct_row "$1" | cut -d'|' -f1; }
 
+# The state that represents the WHOLE job id. Deciding from `head -1` meant a
+# heterogeneous job whose first component succeeded was reported as a success even when a
+# later component failed — and the reaper then matched a "sent ok" marker and stayed quiet.
+#
+# Returns a non-terminal state while any row is still non-terminal, so polling waits for
+# all of them; otherwise the worst state across every row.
+overall_state() {
+    local rows; rows=$(sacct -j "$1" --allocations -n -P --format=State 2>/dev/null \
+                       | sed 's/ by .*//; s/+$//; /^$/d')
+    [ -n "$rows" ] || return 0
+    local r
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        if ! is_terminal_state "$r"; then printf '%s' "$r"; return 0; fi
+    done <<< "$rows"
+    worst_state "$1"
+}
+
 # The largest MaxRSS across the job's steps. sacct reports it in whatever unit it likes,
 # usually kilobytes ("5645469K"), which is unreadable in a phone notification — so
 # normalise to KiB and print it back in a sensible unit.
@@ -639,7 +691,7 @@ cmd_send_finish() {
             # Deliberate silence, so record it as delivered: the reaper does not know
             # about min_seconds and would otherwise announce the job anyway.
             note "ran ${ran}s < min_seconds=${floor} — staying quiet"
-            [ -n "$jid" ] && { claim_marker "$jid" ok >/dev/null 2>&1; settle_marker "$jid" sent ok; }
+            [ -n "$jid" ] && settle_marker "$jid" sent ok
             return 0
         fi
     fi
@@ -648,16 +700,21 @@ cmd_send_finish() {
     [ "$exitcode" = 0 ] && verdict=ok
 
     if [ "$exitcode" = 0 ]; then
-        should_notify end || { [ -n "$jid" ] && { claim_marker "$jid" ok >/dev/null 2>&1; settle_marker "$jid" sent ok; }; return 0; }
+        should_notify end || { [ -n "$jid" ] && settle_marker "$jid" sent ok; return 0; }
     else
-        should_notify end || should_notify fail || { [ -n "$jid" ] && { claim_marker "$jid" bad >/dev/null 2>&1; settle_marker "$jid" sent bad; }; return 0; }
+        should_notify end || should_notify fail || { [ -n "$jid" ] && settle_marker "$jid" sent bad; return 0; }
     fi
 
-    # Claim BEFORE delivering. Delivery can block for timeout x retries, and the reaper
-    # reading an absent marker during that window is exactly how a duplicate happened.
-    if [ -n "$jid" ] && ! claim_marker "$jid" "$verdict"; then
-        note "job $jid is already being reported by someone else"
-        return 0
+    # Take the shared lock BEFORE deciding or delivering. Delivery can block for
+    # timeout x retries, and a reaper reading an absent marker during that window is
+    # exactly how a duplicate happened.
+    if [ -n "$jid" ]; then
+        job_lock "$jid" 0 || { note "job $jid is already being reported by someone else"; return 0; }
+        if [ "$(marker_status "$jid" 2>/dev/null)" = sent ]; then
+            note "job $jid was already delivered"
+            job_unlock "$jid"; return 0
+        fi
+        settle_marker "$jid" inflight "$verdict"
     fi
 
     local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || die "mktemp failed"
@@ -671,6 +728,7 @@ cmd_send_finish() {
     if [ -n "$jid" ]; then
         if [ "$rc" -eq 0 ]; then settle_marker "$jid" sent "$verdict"
         else                    settle_marker "$jid" failed "$verdict"; fi
+        job_unlock "$jid"
     fi
     return $rc
 }
@@ -707,7 +765,9 @@ cmd_reap() {
     case "$budget" in ''|*[!0-9]*) budget=300 ;; esac
     local state="" waited=0
     while [ "$waited" -lt "$budget" ]; do
-        state=$(sacct_state "$jobid")
+        # overall_state, not sacct_state: for an array or a heterogeneous job the first
+        # row can be COMPLETED while later parts are still running or have failed.
+        state=$(overall_state "$jobid")
         [ -n "$state" ] && is_terminal_state "$state" && break
         sleep 10; waited=$((waited + 10))
     done
@@ -722,22 +782,24 @@ cmd_reap() {
     local emoji word sev
     IFS=$'\t' read -r emoji word sev <<< "$(state_verdict "$state")"
 
-    # Resolve against whatever the hook claimed. An in-flight claim means the hook is
-    # mid-delivery, so wait for it to settle rather than racing it.
-    local st vd spun=0
+    # Take the same lock the hook takes. Reading the marker without it was the remaining
+    # half of the duplicate-delivery race: both senders could observe "no marker" and
+    # both proceed. Wait, because the hook may legitimately be mid-delivery.
+    job_lock "$jobid" 120 || {
+        warn "another sender holds the delivery lock for job $jobid; not duplicating it"
+        return 0
+    }
+
+    local st vd
     st=$(marker_status "$jobid" 2>/dev/null || true)
     vd=$(marker_verdict "$jobid" 2>/dev/null || true)
-    while [ "$st" = inflight ] && [ "$spun" -lt 60 ]; do
-        sleep 5; spun=$((spun + 5))
-        st=$(marker_status "$jobid" 2>/dev/null || true)
-        vd=$(marker_verdict "$jobid" 2>/dev/null || true)
-    done
 
     case "$st" in
         sent)
             if [ "$vd" = "$sev" ]; then
                 note "hook already delivered job $jobid as $vd — nothing to add"
                 rm -f "$(marker "$jobid")"
+                job_unlock "$jobid"
                 return 0
             fi
             note "hook delivered '$vd', sacct says '$state' — sending a correction" ;;
@@ -748,7 +810,10 @@ cmd_reap() {
         *)  : ;;
     esac
 
-    should_notify end || should_notify fail || { note "end notifications are off"; return 0; }
+    if ! should_notify end && ! should_notify fail; then
+        note "end notifications are off"; job_unlock "$jobid"; return 0
+    fi
+    settle_marker "$jobid" inflight "$sev"
 
     local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || die "mktemp failed"
     reap_body "$jobid" "$f"
@@ -761,6 +826,7 @@ cmd_reap() {
         # Leave evidence behind rather than a clean slate we would misread next time.
         settle_marker "$jobid" failed "$sev"
     fi
+    job_unlock "$jobid"
     prune_markers
     return $rc
 }
@@ -772,15 +838,19 @@ reap_fallback() {
     warn "sacct gave no terminal state for job $jobid after ${waited}s"
     should_notify end || should_notify fail || return 1
 
-    local st vd
+    # The fallback is a delivery too, so it takes the same lock as every other sender.
+    job_lock "$jobid" 60 || { warn "another sender holds the lock for job $jobid"; return 0; }
+
+    local st
     st=$(marker_status "$jobid" 2>/dev/null || true)
     if [ "$st" = sent ]; then
         note "the hook already reported it; not adding an accounting warning"
         rm -f "$(marker "$jobid")"
+        job_unlock "$jobid"
         return 0
     fi
 
-    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || return 1
+    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || { job_unlock "$jobid"; return 1; }
     {
         printf '\xe2\x9d\x93 <b>job %s</b> ended, outcome unknown\n' "$jobid"
         printf 'Slurm accounting did not report a final state within %ss.\n' "$waited"
@@ -791,6 +861,7 @@ reap_fallback() {
     local rc=$?
     rm -f "$f"
     [ "$rc" -eq 0 ] && settle_marker "$jobid" sent unknown
+    job_unlock "$jobid"
     return $rc
 }
 
