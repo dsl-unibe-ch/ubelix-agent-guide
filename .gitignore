@@ -7,6 +7,6 @@ logs/
 # this checkout, but a stray copy here must not be committable.
 notify.conf
 *.notify.conf
-REVIEW.md
-REVIEW-2.md
-REVIEW-3.md
+# Review briefs and prompts for external reviewers: local working notes, not shipped.
+# Globbed, not enumerated — the list went stale the moment a fourth review existed.
+REVIEW*.md
