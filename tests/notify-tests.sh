@@ -149,7 +149,7 @@ calls() { sed 's/#.*//' "$TMP/lib.sh" | grep -c "[^a-z_]$1\b"; }
 for fn in slurm_elapsed_secs secs_to_human state_verdict is_terminal_state \
           should_notify array_allows html_escape step_maxrss marker_status \
           marker_verdict settle_marker worst_state job_shape \
-          alloc_rows overall_state; do
+          alloc_rows overall_state attempt_id latest_attempt; do
     n=$(calls "$fn")
     if [ "${n:-0}" -ge 1 ]; then ok; else bad "$fn has no caller" ">=1 call" "$n"; fi
 done
@@ -253,7 +253,7 @@ CONF=/tmp/notify.conf
 is "node-local config rejected"   "1" "$(validate_config 2>/dev/null; printf '%s' "$?")"
 CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
 
-echo "== marker protocol: advisory, monotonic, nobody deletes anyone else's =="
+echo "== marker protocol: advisory, last-observed state, nobody deletes anyone else's =="
 rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
 # There is no lock any more. Four rounds of review showed a shared-filesystem lock cannot
 # be made ownership-safe without fencing tokens, and every fix produced a new generation
@@ -272,6 +272,23 @@ is "failed keeps verdict"   "bad"      "$(marker_verdict 902)"
 # The whole point of recording failure: the reaper must still speak when the hook could
 # not. Silence on a failed send is the one outcome that is never acceptable.
 is "failed is not sent"     "yes" "$([ "$(marker_status 902)" != sent ] && echo yes || echo no)"
+
+echo "== a requeued attempt is not silenced by the previous one =="
+# --requeue keeps the SAME SLURM_JOB_ID, so keying markers on the id alone let attempt 1's
+# "sent" marker suppress attempt 2 AND the reaper — silence, in exactly the preemptable
+# workflow templates/gpu-job.sh recommends.
+rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
+SLURM_RESTART_COUNT=0; settle_marker 904 sent bad          # attempt 1 was preempted
+SLURM_RESTART_COUNT=1
+is "attempt 2 sees no marker of its own" "" "$(marker_status 904 2>/dev/null)"
+is "attempt 1 marker still readable"     "sent" "$(marker_status 904 0)"
+settle_marker 904 sent ok                                   # attempt 2 finishes cleanly
+is "attempts are stored separately" "2" "$(ls "$UBELIX_NOTIFY_STATE"/904.*.done | wc -l)"
+# The reaper does not inherit SLURM_RESTART_COUNT, so it must ask the filesystem.
+unset SLURM_RESTART_COUNT
+is "reaper resolves the last attempt" "1"    "$(latest_attempt 904)"
+is "and reads that attempt's verdict"  "ok"  "$(marker_verdict 904 "$(latest_attempt 904)")"
+is "no marker at all -> empty"         ""    "$(latest_attempt 90999)"
 
 echo "== a duplicate is the accepted cost; silence is not =="
 # With no mutual exclusion, two senders that both observe no completed marker will both
@@ -366,9 +383,16 @@ echo "== the reaper must outlive its own polling =="
 def_time=$(sed -n 's/^reaper_time=//p' "$NOTIFY" | head -1)
 def_wait=$(sed -n 's/^reap_wait=//p'  "$NOTIFY" | head -1)
 wall=$(slurm_elapsed_secs "$def_time")
-if [ "$wall" -ge $((def_wait + 150)) ]; then ok
-else bad "shipped reaper_time covers reap_wait" ">=$((def_wait + 150))s" "${wall}s"; fi
+# Assert the boundary production actually enforces (poll + in-flight wait + retries), not
+# a weaker one: pinning +150 here would stay green if the margin regressed to +150.
+if [ "$wall" -ge $((def_wait + 240)) ]; then ok
+else bad "shipped reaper_time covers reap_wait" ">=$((def_wait + 240))s" "${wall}s"; fi
 is "reaper_time parses"  "900" "$wall"
+# 300s polling needs 540s = 09:00. One second under must be rejected.
+CONF=/storage/homefs/nobody/.config/ubelix-agent/notify.conf
+is "08:59 is rejected"  "1" "$(vc 00:08:59 300)"
+is "09:00 is accepted"  "0" "$(vc 00:09:00 300)"
+is "15:00 is accepted"  "0" "$(vc 00:15:00 300)"
 
 echo "== hook signal behaviour (proved by running it, not by reading traps) =="
 # The previous version of these checks inspected `trap -p` output, which cannot tell you
@@ -427,7 +451,7 @@ out=$("$TMP/status.sh" 2>/dev/null); rc=$?
 is "prior handler sees the real status" "SAW=42" "$out"
 is "job exit status is preserved"       "42"     "$rc"
 # ...and the notification still happened, despite the handler exiting.
-is "FINISH still delivered"  "1" "$(ls "$TMP/state2"/99777.done 2>/dev/null | wc -l)"
+is "FINISH still delivered"  "1" "$(ls "$TMP/state2"/99777.*.done 2>/dev/null | wc -l)"
 
 # Sourcing twice must not send START twice nor stack traps.
 mk_job 'true'

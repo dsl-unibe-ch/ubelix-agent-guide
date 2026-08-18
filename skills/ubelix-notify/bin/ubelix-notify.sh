@@ -339,7 +339,25 @@ deliver() {
 
 # ------------------------------------------------------------------ state files
 
-marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
+# Markers are keyed by job id AND attempt. A requeue keeps the SAME SLURM_JOB_ID — that
+# is the whole point of --requeue — so keying on the id alone let attempt 1's "sent"
+# marker silence attempt 2 and the reaper with it. That is silence, in exactly the
+# preemptable + --requeue workflow templates/gpu-job.sh recommends.
+#
+# Slurm exports SLURM_RESTART_COUNT to a requeued job; the first run has none.
+attempt_id() { printf '%s' "${1:-${SLURM_RESTART_COUNT:-0}}"; }
+
+# marker <jobid> [attempt]
+marker() { printf '%s/%s.%s.done' "$STATE_DIR" "$1" "$(attempt_id "${2:-}")"; }
+
+# The highest attempt that has a marker, or empty if none has. The reaper runs after the
+# job is over and does not inherit SLURM_RESTART_COUNT, so it asks the filesystem which
+# attempt actually spoke last.
+latest_attempt() {
+    ls -1 "$STATE_DIR/$1".*.done 2>/dev/null \
+    | sed 's|.*/[^/]*\.\([0-9][0-9]*\)\.done$|\1|' \
+    | sort -n | tail -1
+}
 
 # The marker records what happened, and holds "<status>\t<verdict>":
 #
@@ -351,19 +369,20 @@ marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 # one path left that could still reach the user), and it could not distinguish a delivery
 # in progress from one that never started.
 
-# settle_marker <jobid> <inflight|sent|failed> <verdict>
+# settle_marker <jobid> <inflight|sent|failed> <verdict> [attempt]
 settle_marker() {
     mkdir -p "$STATE_DIR" 2>/dev/null || return 0
-    printf '%s\t%s\n' "$2" "$3" > "$(marker "$1")" 2>/dev/null || true
+    printf '%s\t%s\n' "$2" "$3" > "$(marker "$1" "${4:-}")" 2>/dev/null || true
 }
 
+# marker_field <jobid> <field> [attempt]
 marker_field() {
-    local f; f=$(marker "$1")
+    local f; f=$(marker "$1" "${3:-}")
     [ -f "$f" ] || return 1
     head -1 "$f" 2>/dev/null | cut -f"$2"
 }
-marker_status()  { marker_field "$1" 1; }
-marker_verdict() { marker_field "$1" 2; }
+marker_status()  { marker_field "$1" 1 "${2:-}"; }
+marker_verdict() { marker_field "$1" 2 "${2:-}"; }
 
 # There is deliberately NO lock here.
 #
@@ -382,6 +401,7 @@ marker_verdict() { marker_field "$1" 2; }
 prune_markers() {
     [ -d "$STATE_DIR" ] || return 0
     find "$STATE_DIR" -maxdepth 1 -name '*.done' -mtime +7 -delete 2>/dev/null || true
+    find "$STATE_DIR" -maxdepth 1 -name '*.[0-9].done' -mtime +7 -delete 2>/dev/null || true
     find "$STATE_DIR" -maxdepth 1 -name 'reaper-*.err' -mtime +7 -delete 2>/dev/null || true
 }
 
@@ -790,13 +810,17 @@ cmd_reap() {
     # Give a delivery that is genuinely under way a chance to finish, so the common case
     # does not produce two messages. This is a bounded wait, not a claim: if it never
     # settles we report anyway rather than inherit the silence of a sender that died.
-    local st vd spun=0
-    st=$(marker_status "$jobid" 2>/dev/null || true)
-    vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+    # Ask which attempt spoke last rather than assuming attempt 0: after a requeue the
+    # only marker that describes this run is the newest one.
+    local st vd spun=0 att
+    att=$(latest_attempt "$jobid")
+    st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
+    vd=$(marker_verdict "$jobid" "$att" 2>/dev/null || true)
     while [ "$st" = inflight ] && [ "$spun" -lt 60 ]; do
         sleep 5; spun=$((spun + 5))
-        st=$(marker_status "$jobid" 2>/dev/null || true)
-        vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+        att=$(latest_attempt "$jobid")
+        st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
+        vd=$(marker_verdict "$jobid" "$att" 2>/dev/null || true)
     done
 
     case "$st" in
@@ -816,7 +840,7 @@ cmd_reap() {
     if ! should_notify end && ! should_notify fail; then
         note "end notifications are off"; return 0
     fi
-    settle_marker "$jobid" inflight "$sev"
+    settle_marker "$jobid" inflight "$sev" "${att:-0}"
 
     local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || die "mktemp failed"
     reap_body "$jobid" "$f"
@@ -825,8 +849,8 @@ cmd_reap() {
     rm -f "$f"
     # Record the outcome rather than deleting the marker: nobody removes anybody else's
     # state any more, and prune_markers ages these out.
-    if [ "$rc" -eq 0 ]; then settle_marker "$jobid" sent "$sev"
-    else                     settle_marker "$jobid" failed "$sev"; fi
+    if [ "$rc" -eq 0 ]; then settle_marker "$jobid" sent "$sev" "${att:-0}"
+    else                     settle_marker "$jobid" failed "$sev" "${att:-0}"; fi
     prune_markers
     return $rc
 }
@@ -839,8 +863,9 @@ reap_fallback() {
     should_notify end || should_notify fail || return 1
 
     # The fallback is a delivery too, so it takes the same lock as every other sender.
-    local st
-    st=$(marker_status "$jobid" 2>/dev/null || true)
+    local st att
+    att=$(latest_attempt "$jobid")
+    st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
     if [ "$st" = sent ]; then
         note "the hook already reported it; not adding an accounting warning"
         return 0
@@ -856,7 +881,7 @@ reap_fallback() {
     deliver "job $jobid ended, outcome unknown" "$f"
     local rc=$?
     rm -f "$f"
-    [ "$rc" -eq 0 ] && settle_marker "$jobid" sent unknown
+    [ "$rc" -eq 0 ] && settle_marker "$jobid" sent unknown "${att:-0}"
     return $rc
 }
 
