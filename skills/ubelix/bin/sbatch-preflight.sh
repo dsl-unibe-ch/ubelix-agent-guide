@@ -629,6 +629,51 @@ if grep -qE '^[[:space:]]*(conda|pip|python -m venv|uv venv)\b' "$SCRIPT" &&
          "envs in \$HOME burn the 1M file quota"
 fi
 
+# ----------------------------------------------------------- 10. notifications
+
+MAILTYPE=$(g mail-type); MAILUSER=$(g mail-user)
+HOOKED=0
+grep -qE '^[[:space:]]*(source|\.)[[:space:]]+.*notify-hook\.sh' "$SCRIPT" && HOOKED=1
+
+if [ -n "$MAILTYPE" ] && [ -z "$MAILUSER" ]; then
+    # Slurm falls back to <user>@<MailDomain>, and MailDomain is unset on this cluster,
+    # so the mail is generated and then goes nowhere.
+    warn "--mail-type is set but --mail-user is not" \
+         "MailDomain is unset here, so there is no default address — add --mail-user=you@example.org"
+fi
+
+case ",$MAILTYPE," in
+    *,ALL,*|*,all,*)
+        if [ -n "$ARR" ]; then
+            warn "--mail-type=ALL on an array sends one mail per task" \
+                 "that is $(printf '%s' "$ARR" | sed 's/%.*//') mails; use END,FAIL or ARRAY_TASKS deliberately"
+        fi ;;
+esac
+
+if [ "$HOOKED" = 1 ]; then
+    ok "notify-hook.sh sourced"
+    # The hook's exit trap covers a normal exit. It cannot cover SIGKILL, which is how a
+    # preemptable job actually dies — so on those QoS the warning signal is what turns a
+    # silent disappearance into a message.
+    if grep -qE '^[[:space:]]*#SBATCH[[:space:]].*--signal=B:' "$SCRIPT"; then
+        ok "warning signal requested with the B: prefix"
+    elif grep -qE '^[[:space:]]*#SBATCH[[:space:]].*--signal=' "$SCRIPT"; then
+        # Present but wrong, which is worse than absent: it looks handled and is not.
+        fail "--signal has no B: prefix, so the batch shell never receives it" \
+             "write --signal=B:TERM@60; without B: the signal goes only to job steps and no bash trap runs"
+    else
+        case "$QOS" in
+            *preemptable*)
+                warn "notify-hook on a preemptable qos with no --signal=B:" \
+                     "add '#SBATCH --signal=B:TERM@60' or preemption arrives as SIGKILL and the hook never fires" ;;
+        esac
+    fi
+    if [ ! -f "${UBELIX_NOTIFY_CONF:-$HOME/.config/ubelix-agent/notify.conf}" ]; then
+        warn "notify-hook is sourced but no notification config exists" \
+             "run: ubelix-notify.sh setup"
+    fi
+fi
+
 # ------------------------------------------------------------------- summary
 
 echo

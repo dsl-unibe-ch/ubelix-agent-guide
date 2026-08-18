@@ -137,6 +137,28 @@ location and leaves the old one just as full.
 `--submit` runs the full inode census as a batch job, because a tree walk of that many
 files on GPFS does not finish in a login session — measured, not assumed.
 
+```bash
+ubelix-notify.sh setup
+ubelix-notify.sh submit myjob.sh
+```
+
+Tells you on Telegram when a job starts and when it ends, with the exit code and the tail
+of its log. The part that is not obvious: **a job that is SIGKILLed cannot report on
+itself**, and SIGKILL is how the interesting failures arrive here — cgroup OOM, `scancel`,
+preemption on `job_gpu_preemptable`, node failure. So `submit` also arms a "reaper": a
+1-CPU, 256 MB companion job held on `--dependency=afterany` that starts only once the
+watched job is over, reads `sacct`, and reports what actually happened.
+
+The two paths deduplicate, so a normal job sends one message — and when the in-job hook
+and `sacct` disagree, the reaper sends a correction. Slurm's own `--mail-type` stays on
+underneath as a backstop that survives this toolkit being broken.
+
+It installs on its own, without the rest of this guide:
+
+```bash
+skills/ubelix-notify/install.sh
+```
+
 ## Personalisation
 
 `install.sh` creates `~/.config/ubelix-agent/preferences.md` — outside the checkout, so
@@ -175,8 +197,14 @@ skills/ubelix/                  the skill — self-contained, so copying this on
   references/failures.md        symptom → cause → fix
   references/upstream.md        where the official docs for each topic live
 skills/ubelix-dsl/              optional: Data Science Lab conventions
+skills/ubelix-notify/           optional: job start/finish/failure notifications
+  SKILL.md                      how the two notification paths fit together
+  bin/ubelix-notify.sh          setup, send, submit, watch, reap
+  templates/notify-hook.sh      the snippet a job script sources
+  install.sh                    installs this layer ON ITS OWN, no guide required
 bin/, templates/                symlinks into the skill, for convenience at the repo root
 tests/run-tests.sh              unit tests for the parsers
+tests/notify-tests.sh           unit tests for the notifier, no token or network needed
 tests/install-tests.sh          installer must not destroy existing files
 tests/live-tests.sh             preflight vs `sbatch --test-only`, must agree
 install.sh

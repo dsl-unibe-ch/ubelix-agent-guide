@@ -68,6 +68,8 @@ ubelix-facts.sh --json       # same, machine-readable
 sbatch-preflight.sh job.sh   # validate a job script; exit 1 means do not submit
 ubelix-cleanup.sh            # what is eating the $HOME quota, and how to move it off
 ubelix-shortcuts.sh --hpc    # the user's shell aliases/functions and their expansions
+ubelix-notify.sh submit j.sh # sbatch it and get told when it starts, ends or dies
+ubelix-notify.sh watch <id>  # same, for a job already in the queue
 sqos                         # UBELIX helper: your QoS time and per-GPU-type caps
 squeue --me                  # your queue
 sacct -j <id> --format=JobID,State,Elapsed,MaxRSS,ReqTRES

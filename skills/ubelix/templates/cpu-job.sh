@@ -19,6 +19,11 @@
 
 set -euo pipefail
 
+# Be told when this starts and finishes. Configure once with `ubelix-notify.sh setup`,
+# then submit with `ubelix-notify.sh submit cpu-job.sh` so the OOM/scancel cases are
+# covered too. Uncomment:
+# source ~/.local/bin/notify-hook.sh
+
 # Fail loudly rather than inheriting a half-configured login shell.
 module purge
 module load Python/3.11.3-GCCcore-12.3.0     # verify with: module spider Python

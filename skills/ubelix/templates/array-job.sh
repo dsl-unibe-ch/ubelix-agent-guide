@@ -25,6 +25,10 @@
 
 set -euo pipefail
 
+# Notifications on an array default to one message for the whole thing, not one per task
+# — see array_mode in `ubelix-notify.sh config`. Uncomment:
+# source ~/.local/bin/notify-hook.sh
+
 module purge
 module load Python/3.11.3-GCCcore-12.3.0
 

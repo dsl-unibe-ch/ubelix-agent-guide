@@ -349,3 +349,38 @@ Batch jobs get a non-login shell. Anything set up in `~/.bashrc` behind an inter
 guard, anything from `conda init`, and Lmod itself may be missing. Make job scripts
 self-contained: `#!/bin/bash`, `module purge`, explicit `module load`, explicit paths to
 interpreters.
+
+## Notifications
+
+### The job died and no notification arrived
+
+An exit trap runs only when the process is allowed to exit. The failures worth being told
+about are mostly SIGKILL, where nothing runs at all:
+
+| Cause | Trap fires? |
+|---|---|
+| Your program exited non-zero | yes |
+| `--time` reached | only with `#SBATCH --signal=B:TERM@60` |
+| Preempted | only with `#SBATCH --signal=B:TERM@60` |
+| cgroup OOM kill | **no** |
+| `scancel` | **no** |
+| Node failure | **no** |
+
+For the "no" rows the report has to come from outside the job, after the fact. That is
+what `ubelix-notify.sh watch <jobid>` arms — a companion job on `--dependency=afterany`
+that reads `sacct` once the job is over. Slurm's own `--mail-type=END,FAIL` is generated
+by `slurmctld` and covers all of it too.
+
+See the `ubelix-notify` skill.
+
+### `--signal=TERM@60` set, but the trap still never runs
+
+Missing the `B:` prefix. Without it Slurm signals the job *steps*, not the batch shell,
+so no `trap` in the job script is reached. It must be `--signal=B:TERM@60`.
+
+### Slurm mail never arrives
+
+`MailDomain` is unset on this cluster, so an unqualified `--mail-user=jsmith` has nowhere
+to go — use a full address. `/etc/slurm/mailwrapper.sh` also consults
+`/etc/slurm/mail.blacklist` and sleeps 20 s before sending, so a mail that looks lost may
+simply be late. External addresses are subject to the receiving side's spam filtering.

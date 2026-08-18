@@ -141,6 +141,16 @@ partitions are routinely fully allocated and waits of hours are ordinary. Check
 `squeue --me --start` before assuming something is wrong, and never busy-poll: submit,
 report the job id, and let the user come back to it.
 
+Rather than coming back to it, be told. The `ubelix-notify` skill sends a Telegram message
+when a job starts and when it ends, and covers the SIGKILL cases (OOM, `scancel`,
+preemption, node failure) that a job cannot report on itself:
+
+```bash
+ubelix-notify.sh setup             # once
+ubelix-notify.sh submit myjob.sh   # instead of sbatch
+ubelix-notify.sh watch <jobid>     # for something already queued
+```
+
 ## 6. When something fails
 
 `references/failures.md` maps the recurring symptoms to causes and fixes. Check it before
@@ -197,4 +207,5 @@ regenerates the shortcut table from their shell config.
 | [references/containers.md](references/containers.md) | Apptainer: running, binding, GPUs, building |
 | [references/ondemand.md](references/ondemand.md) | the web UI, VS Code / Jupyter sessions, their limits |
 | [references/failures.md](references/failures.md) | symptom → cause → fix |
+| the `ubelix-notify` skill | being told when a job starts, finishes or dies |
 | [references/upstream.md](references/upstream.md) | where the authoritative documentation for each topic lives |

@@ -3,6 +3,10 @@
 slurm-*.out
 slurm-*.err
 logs/
+# Never commit a bot token. The real config lives in ~/.config/ubelix-agent/, outside
+# this checkout, but a stray copy here must not be committable.
+notify.conf
+*.notify.conf
 REVIEW.md
 REVIEW-2.md
 REVIEW-3.md

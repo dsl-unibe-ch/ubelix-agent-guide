@@ -3,13 +3,14 @@
 #
 #   ./install.sh                     global install for the current user (default)
 #   ./install.sh --dsl               ...and the DSL-specific layer
+#   ./install.sh --no-notify         skip the job-notification layer (installed by default)
 #   ./install.sh --project <path>    drop agent files into one project
 #   ./install.sh --dry-run           show what would change, touch nothing
 #   ./install.sh --uninstall         undo a global install
 #
 # Global install:
-#   ~/.local/bin/*.sh            symlinks to the four commands
-#   ~/.claude/skills/ubelix[-dsl]  symlink — discovered by Claude Code AND GitHub Copilot
+#   ~/.local/bin/*.sh            symlinks to the commands
+#   ~/.claude/skills/ubelix[-dsl,-notify]  symlink — discovered by Claude Code AND Copilot
 #   ~/.claude/CLAUDE.md          marked block importing AGENTS.md and your preferences
 #   ~/.codex/AGENTS.md           marked block with both inlined (Codex has no skill lookup)
 #
@@ -37,7 +38,7 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 
 PREFS="$HOME/.config/ubelix-agent/preferences.md"
 
-MODE=global; PROJECT=""; WITH_DSL=0; DRY=0; SEED=1
+MODE=global; PROJECT=""; WITH_DSL=0; WITH_NOTIFY=1; DRY=0; SEED=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-seed)   SEED=0 ;;
@@ -45,9 +46,11 @@ while [ $# -gt 0 ]; do
         --project)   MODE=project; PROJECT="${2:-}"; shift
                      [ -n "$PROJECT" ] || { echo "--project needs a path" >&2; exit 2; } ;;
         --dsl)       WITH_DSL=1 ;;
+        --notify)    WITH_NOTIFY=1 ;;
+        --no-notify) WITH_NOTIFY=0 ;;
         --dry-run|-n) DRY=1 ;;
         --uninstall) MODE=uninstall ;;
-        -h|--help)   sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -151,12 +154,19 @@ if [ "$MODE" = uninstall ]; then
         n="$HOME/.local/bin/$b"
         if [ -L "$n" ]; then act "unlink $n"; run rm -f "$n"; fi
     done
-    for n in "$HOME/.claude/skills/ubelix" "$HOME/.claude/skills/ubelix-dsl"; do
+    for n in "$HOME/.local/bin/ubelix-notify.sh" "$HOME/.local/bin/notify-hook.sh"; do
+        if [ -L "$n" ]; then act "unlink $n"; run rm -f "$n"; fi
+    done
+    for n in "$HOME/.claude/skills/ubelix" "$HOME/.claude/skills/ubelix-dsl" \
+             "$HOME/.claude/skills/ubelix-notify"; do
         if [ -L "$n" ]; then act "unlink $n"; run rm -f "$n"; else say "not linked: $n"; fi
     done
     strip_block "$HOME/.claude/CLAUDE.md"
     strip_block "$HOME/.codex/AGENTS.md"
     [ -f "$PREFS" ] && say "kept your preferences: $PREFS  (delete it yourself if you want)"
+    if [ -f "$HOME/.config/ubelix-agent/notify.conf" ]; then
+        say "kept your notification config: $HOME/.config/ubelix-agent/notify.conf"
+    fi
     echo
     echo "done. Backups: *.bak-$STAMP"
     exit 0
@@ -210,6 +220,9 @@ skill in .claude/skills/ubelix/."
     if [ "$WITH_DSL" = 1 ]; then
         install_skill "$REPO/skills/ubelix-dsl" "$PROJECT/.claude/skills/ubelix-dsl"
     fi
+    if [ "$WITH_NOTIFY" = 1 ]; then
+        install_skill "$REPO/skills/ubelix-notify" "$PROJECT/.claude/skills/ubelix-notify"
+    fi
 
     echo
     echo "done. Commit these:"
@@ -238,6 +251,14 @@ case ":$PATH:" in
     *) say "note: ~/.local/bin is not on PATH — add it in ~/.bashrc" ;;
 esac
 
+# The notifier lives in its own skill and keeps its own bin/, because it is meant to be
+# installable without the rest of the guide (skills/ubelix-notify/install.sh does exactly
+# that). Here it just comes along for the ride.
+if [ "$WITH_NOTIFY" = 1 ]; then
+    link "$REPO/skills/ubelix-notify/bin/ubelix-notify.sh"     "$HOME/.local/bin/ubelix-notify.sh"
+    link "$REPO/skills/ubelix-notify/templates/notify-hook.sh" "$HOME/.local/bin/notify-hook.sh"
+fi
+
 echo
 echo "skills -> ~/.claude/skills"
 link "$REPO/skills/ubelix" "$HOME/.claude/skills/ubelix"
@@ -245,6 +266,11 @@ if [ "$WITH_DSL" = 1 ]; then
     link "$REPO/skills/ubelix-dsl" "$HOME/.claude/skills/ubelix-dsl"
 else
     say "DSL layer not installed (pass --dsl if you want it)"
+fi
+if [ "$WITH_NOTIFY" = 1 ]; then
+    link "$REPO/skills/ubelix-notify" "$HOME/.claude/skills/ubelix-notify"
+else
+    say "notification layer not installed (pass --notify if you want it)"
 fi
 
 echo
@@ -294,6 +320,8 @@ else
     echo "done. Verify with:"
     echo "    ubelix-facts.sh"
     echo "    sbatch-preflight.sh $REPO/templates/gpu-job.sh"
+    [ "$WITH_NOTIFY" = 1 ] && \
+    echo "    ubelix-notify.sh setup           to be told when your jobs start and finish"
     echo
     echo "Backups of anything modified: *.bak-$STAMP"
 fi

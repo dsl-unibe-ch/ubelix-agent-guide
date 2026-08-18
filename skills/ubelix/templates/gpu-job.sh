@@ -20,6 +20,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --requeue
+#SBATCH --signal=B:TERM@60
 #SBATCH --output=slurm-%x-%j.out
 #SBATCH --error=slurm-%x-%j.err
 #
@@ -28,8 +29,17 @@
 #
 # --requeue is deliberate: a preemptable job restarts FROM THE BEGINNING when preempted.
 # Checkpoint, or use --no-requeue and accept losing the work.
+#
+# --signal=B:TERM@60 asks for SIGTERM 60 seconds before the wall clock ends, and the B:
+# prefix sends it to the batch shell so a bash trap can actually catch it. Without B: the
+# signal goes only to the job steps and no trap in this script ever runs.
 
 set -euo pipefail
+
+# Be told when this starts and finishes, including when it is preempted — which on this
+# QoS is routine. Configure once with `ubelix-notify.sh setup`, then submit with
+# `ubelix-notify.sh submit gpu-job.sh`. Uncomment:
+# source ~/.local/bin/notify-hook.sh
 
 module purge
 module load CUDA                              # verify with: module spider CUDA
