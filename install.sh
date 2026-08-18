@@ -232,7 +232,8 @@ skill in .claude/skills/ubelix/."
     echo "    .claude/skills/ubelix/           the skill, read by both Claude Code and Copilot"
     echo
     echo "Note: --uninstall only reverses a global install. To remove this, delete the"
-    echo "block marked '$BEGIN' from the three files and drop .claude/skills/ubelix."
+    echo "block marked '$BEGIN' from the three files and drop .claude/skills/ubelix"
+    echo "(plus .claude/skills/ubelix-dsl and .claude/skills/ubelix-notify if present)."
     exit 0
 fi
 

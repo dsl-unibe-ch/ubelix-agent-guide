@@ -9,6 +9,10 @@
 #
 #   tests/notify-tests.sh
 #
+#
+# shellcheck disable=SC2034,SC2154
+# CFG and the SLURM_* variables are populated by the library sourced at run time from a
+# path shellcheck cannot follow, so it cannot see their assignments or their uses.
 set -uo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -34,6 +38,9 @@ UBELIX_NOTIFY_STATE="$TMP/state"
 export UBELIX_NOTIFY_CONF UBELIX_NOTIFY_STATE
 # shellcheck disable=SC1090
 . "$TMP/lib.sh"
+# The library installs its own EXIT trap for token temp files, which replaces ours.
+# Re-arm afterwards so the scratch directory is still cleaned up.
+trap 'rm -rf "$TMP"' EXIT
 load_config
 
 echo "== parse_conf (strict KEY=VALUE, never sourced) =="
@@ -140,7 +147,8 @@ echo "== helpers are actually wired up =="
 # make every function look used, which is exactly how the original bug survived.
 calls() { sed 's/#.*//' "$TMP/lib.sh" | grep -c "[^a-z_]$1\b"; }
 for fn in slurm_elapsed_secs secs_to_human state_verdict is_terminal_state \
-          should_notify array_allows html_escape step_maxrss reported_verdict; do
+          should_notify array_allows html_escape step_maxrss marker_status \
+          marker_verdict claim_marker settle_marker worst_state job_shape alloc_rows; do
     n=$(calls "$fn")
     if [ "${n:-0}" -ge 1 ]; then ok; else bad "$fn has no caller" ">=1 call" "$n"; fi
 done
@@ -153,12 +161,66 @@ is "no double escape" "&lt;a&gt; &amp;" "$(printf '<a> &' | html_escape)"
 
 echo "== marker protocol (hook vs reaper deduplication) =="
 rm -rf "$UBELIX_NOTIFY_STATE"
-is "nothing claimed yet"   ""     "$(reported_verdict 555)"
-mark_reported 555 ok
-is "claim is readable"     "ok"   "$(reported_verdict 555)"
-mark_reported 555 bad
-is "claim is overwritten"  "bad"  "$(reported_verdict 555)"
-is "marker path"           "$UBELIX_NOTIFY_STATE/555.done" "$(marker 555)"
+is "marker path"            "$UBELIX_NOTIFY_STATE/555.done" "$(marker 555)"
+is "nothing claimed yet"    ""    "$(marker_status 555)"
+
+# The claim must be atomic: whoever wins it owns delivery, and a second claimant must be
+# told no. Recording only "reported" allowed hook and reaper to both pass the check
+# before either had written anything, which sent the user two messages.
+claim_marker 555 ok
+is "first claim wins"       "0"   "$?"
+is "claim is in flight"     "inflight" "$(marker_status 555)"
+claim_marker 555 ok 2>/dev/null
+is "second claim is refused" "1"  "$?"
+
+settle_marker 555 sent ok
+is "settled status"         "sent" "$(marker_status 555)"
+is "settled verdict"        "ok"   "$(marker_verdict 555)"
+
+# A FAILED delivery must not silence the other party: the reaper is the last path to the
+# user once the job's shell is gone. This is the regression that mattered most.
+settle_marker 555 failed bad
+is "failure is recorded"    "failed" "$(marker_status 555)"
+is "failure keeps verdict"  "bad"    "$(marker_verdict 555)"
+
+echo "== worst_state ranking (an array is only OK if all of it is OK) =="
+rank_of() {
+    printf '%s\n' "$@" | sed 's/ by .*//; s/+$//; /^$/d' | awk '
+        function rank(s) {
+            if (s == "OUT_OF_MEMORY" || s == "FAILED" || s == "NODE_FAIL" ||
+                s == "BOOT_FAIL"     || s == "TIMEOUT" || s == "DEADLINE") return 3
+            if (s == "CANCELLED" || s == "PREEMPTED" || s == "REVOKED")    return 2
+            if (s == "COMPLETED")                                          return 1
+            return 2
+        }
+        { r = rank($0); if (r > best) { best = r; s = $0 } }
+        END { if (s != "") print s }'
+}
+is "all completed"          "COMPLETED"     "$(rank_of COMPLETED COMPLETED)"
+is "one failure dominates"  "FAILED"        "$(rank_of COMPLETED FAILED COMPLETED)"
+is "oom beats cancelled"    "OUT_OF_MEMORY" "$(rank_of CANCELLED OUT_OF_MEMORY)"
+is "cancelled beats ok"     "CANCELLED"     "$(rank_of COMPLETED 'CANCELLED by 42')"
+
+echo "== log tail is bounded (Telegram caps sendMessage at 4096 characters) =="
+# log_tail is user-configurable with no useful upper bound, and escaping only makes the
+# text longer, so the block has to be trimmed at a line boundary — the one place a cut
+# cannot split an HTML entity.
+trim() { awk -v budget="$1" '
+    { line[NR] = $0; len[NR] = length($0) + 1 }
+    END {
+        total = 0; start = NR + 1
+        for (i = NR; i >= 1; i--) { if (total + len[i] > budget) break; total += len[i]; start = i }
+        if (start > NR) start = NR
+        if (start > 1) print "... (earlier lines trimmed)"
+        for (i = start; i <= NR; i++) print line[i]
+    }'; }
+big=$(for i in $(seq 1 400); do printf 'x%.0s' $(seq 1 200); echo; done)
+out=$(printf '%s\n' "$big" | trim 2400)
+n=$(printf '%s' "$out" | wc -c)
+if [ "$n" -le 2600 ]; then ok; else bad "400x200 log trimmed" "<=2600 chars" "$n"; fi
+is "trim is announced"  "1" "$(printf '%s\n' "$out" | grep -c 'earlier lines trimmed')"
+# Never drop everything: the last line is the most useful one in a failure.
+is "keeps the last line" "1" "$(printf 'short\nLASTLINE\n' | trim 4 | grep -c LASTLINE)"
 
 echo "== the hook cannot kill the job it reports on =="
 # The whole design rests on this: a job script runs under `set -euo pipefail`, and a
@@ -183,6 +245,48 @@ is "failing job keeps its code" "42" "$?"
 # And with no ubelix-notify.sh anywhere, the job must still run.
 env -u UBELIX_NOTIFY_BIN HOME=/nonexistent PATH=/usr/bin:/bin "$TMP/job.sh" >/dev/null 2>&1
 is "missing command is survivable" "0" "$?"
+
+echo "== hook signal behaviour (proved by running it, not by reading traps) =="
+# The previous version of these checks inspected `trap -p` output, which cannot tell you
+# what the handler DOES. It re-raised USR1, whose default action is to terminate with
+# 138, so the documented --signal=B:USR1@300 warning killed the job it was meant to warn.
+mk_job() {
+    cat > "$TMP/sig.sh" <<EOF
+#!/bin/bash
+set -euo pipefail
+export UBELIX_NOTIFY_CONF="$TMP/a.conf"
+export UBELIX_NOTIFY_STATE="$TMP/state"
+export UBELIX_NOTIFY_BIN="$NOTIFY"
+export SLURM_JOB_ID=99123 SLURM_JOB_NAME=sigtest
+source "$REPO/skills/ubelix-notify/templates/notify-hook.sh"
+$1
+EOF
+    chmod +x "$TMP/sig.sh"
+}
+
+# USR1 is a WARNING: the job must survive it and reach its own exit.
+mk_job 'kill -USR1 $$; sleep 0.3; echo SURVIVED; exit 0'
+out=$("$TMP/sig.sh" 2>/dev/null); rc=$?
+is "USR1 does not kill the job"  "0"        "$rc"
+is "USR1 lets execution continue" "SURVIVED" "$out"
+
+# TERM is terminal: report, then re-raise so Slurm records 143 rather than a clean exit.
+mk_job 'kill -TERM $$; sleep 5; echo NOTREACHED'
+"$TMP/sig.sh" >/dev/null 2>&1
+is "TERM still terminates as 143" "143" "$?"
+
+echo "== hook composes with the job's own traps =="
+# Silently replacing a user's EXIT trap deletes their checkpointing.
+mk_job 'true'
+sed -i 's|^source |trap "echo MYCLEANUP" EXIT\nsource |' "$TMP/sig.sh"
+is "existing EXIT trap survives" "MYCLEANUP" "$("$TMP/sig.sh" 2>/dev/null)"
+
+# Sourcing twice must not send START twice nor stack traps.
+mk_job 'true'
+# match the whole line, trailing quote included, or the rewrite leaves a stray quote
+sed -i "s|^source .*|source \"$REPO/skills/ubelix-notify/templates/notify-hook.sh\"; source \"$REPO/skills/ubelix-notify/templates/notify-hook.sh\"|" "$TMP/sig.sh"
+"$TMP/sig.sh" >/dev/null 2>&1
+is "double source is harmless" "0" "$?"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

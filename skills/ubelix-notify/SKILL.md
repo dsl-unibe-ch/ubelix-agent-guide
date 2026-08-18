@@ -91,8 +91,21 @@ To be warned *before* a time limit or a preemption instead of after, the job mus
 Slurm for a signal — and it must be the `B:` form, or the batch shell never sees it:
 
 ```bash
-#SBATCH --signal=B:TERM@60
+#SBATCH --signal=B:TERM@60     # terminal: report, then let Slurm kill the job
+#SBATCH --signal=B:USR1@300    # warning:  report and KEEP RUNNING
 ```
+
+The two are handled differently on purpose. `TERM` means Slurm is about to end the job,
+so the hook reports and re-raises it, and the recorded exit status stays a truthful 143.
+`USR1` is only a heads-up — but its *default* action is still to terminate the process
+(exit 138), so re-raising it would kill the job three minutes early. The hook sends a
+"still running" warning and returns, and the real end is still reported by the exit trap.
+
+### It composes with your own traps
+
+Sourcing the hook does not replace an existing `EXIT`, `TERM` or `USR1` handler — yours
+runs first, then the notification. Sourcing it twice is a no-op. Your checkpointing keeps
+working.
 
 ## Configuration keys
 
@@ -104,6 +117,7 @@ Slurm for a signal — and it must be the `B:` form, or the batch shell never se
 | `log_tail` | `12` | lines of the job log attached to a failure |
 | `min_seconds` | `0` | stay quiet about *successes* shorter than this |
 | `reaper` | `1` | set `0` to disable the companion job |
+| `reap_wait` | `300` | seconds the reaper waits for `sacct` before reporting "outcome unknown" |
 | `reaper_partition` / `reaper_qos` / `reaper_account` | `epyc2` / `job_gratis` / `gratis` | where the reaper runs |
 | `mail_auto` | `1` | `submit` adds `--mail-type` when the script has none |
 
@@ -130,6 +144,8 @@ Check in this order — it is almost always the first two.
 | `test` fails, "chat not found" | you never messaged the bot | send the bot any message, then re-run `setup` |
 | Start arrives, end never does | the job was SIGKILLed and the reaper is not armed | `ubelix-notify.sh watch <jobid>`, or submit via `ubelix-notify.sh submit` |
 | Two end messages | the hook and `sacct` genuinely disagree | that is the correction path working; read both |
+| "ended, outcome unknown" | `sacct` had no terminal state within `reap_wait` | accounting lag; check `sacct -j <id>` yourself. Better than the silence this replaced |
+| A failure message arrives twice | the hook's send failed, so the reaper retried | expected: a failed delivery deliberately leaves the reaper free to try |
 | Reaper stuck `PENDING` reason `Dependency` | normal — it is waiting for the job | nothing to do |
 | Reaper ran but said "no telegram_token" | `UBELIX_NOTIFY_CONF` points somewhere node-local | `/tmp`, `/var/tmp` and `/scratch/local` are per-node; the reaper runs on a different node. Keep the config on `/storage` |
 | Reaper vanished with `DependencyNeverSatisfied` | the watched job never reached a terminal state Slurm recognised | check `sacct -j <id>`; the mail backstop still fired |

@@ -19,7 +19,14 @@
 #   #SBATCH --signal=B:TERM@60
 #
 # Sourcing this file must never be able to kill the job it is reporting on. Every call
-# below is guarded, and the traps preserve the real exit status.
+# below is guarded, existing traps are chained rather than replaced, and sourcing twice
+# is a no-op.
+
+# Idempotence: sourcing twice must not send START twice or stack traps.
+if [ -n "${_UBN_LOADED:-}" ]; then
+    :
+else
+_UBN_LOADED=1
 
 # Resolve the command. A batch job runs a non-login, non-interactive shell: it never
 # sources .bashrc, so aliases are gone and PATH is only whatever the submitting shell
@@ -51,8 +58,31 @@ else
         unset _ubn_info
     fi
 
+    # Chain, do not clobber. A job script may already have installed its own cleanup
+    # handler — silently replacing it would delete the user's checkpointing.
+    # `trap -p` prints:  trap -- 'body' SIGNAL   with embedded ' written as '\''
+    _ubn_prev() {
+        local sig="$1" line
+        line=$(trap -p "$sig" 2>/dev/null) || return 0
+        [ -n "$line" ] || return 0
+        line=${line#trap -- }
+        line=${line% "$sig"}
+        # strip the outer single quotes and un-escape the embedded ones
+        line=${line#\'}
+        line=${line%\'}
+        printf '%s' "${line//\'\\\'\'/\'}"
+    }
+    _UBN_PREV_EXIT=$(_ubn_prev EXIT)
+    _UBN_PREV_TERM=$(_ubn_prev TERM)
+    _UBN_PREV_USR1=$(_ubn_prev USR1)
+
+    _ubn_run_prev() {
+        [ -n "${1:-}" ] || return 0
+        eval "$1" || true
+    }
+
     # Guard against double-firing: the EXIT trap runs after a signal trap has already
-    # reported, and a job script that sources this file twice should still send once.
+    # reported the end.
     _ubn_sent=0
 
     _ubn_finish() {
@@ -65,27 +95,39 @@ else
     # $? must be captured on the very first line: anything else overwrites it.
     _ubn_on_exit() {
         local rc=$?
+        _ubn_run_prev "${_UBN_PREV_EXIT:-}"
         _ubn_finish "$rc"
         return 0
     }
 
-    # A warning signal means the job is about to be killed by Slurm — time limit, or
-    # preemption on a preemptable QoS. Report it, then re-raise so the job's own cleanup
-    # and Slurm's accounting still see the signal they expect.
-    _ubn_on_signal() {
-        local sig="$1"
-        [ "${_ubn_sent}" = 1 ] && return 0
-        _ubn_sent=1
-        "$UBELIX_NOTIFY_BIN" finish "signal-$sig" --quiet >/dev/null 2>&1 || true
-        trap - "$sig" EXIT
-        kill -s "$sig" $$ 2>/dev/null || true
+    # SIGTERM is terminal: Slurm is about to kill this job (time limit, or preemption).
+    # Report the end, then re-raise so the job's own cleanup and Slurm's accounting see
+    # the signal they expect and the recorded exit status stays truthful (143).
+    _ubn_on_term() {
+        _ubn_run_prev "${_UBN_PREV_TERM:-}"
+        [ "${_ubn_sent}" = 1 ] || { _ubn_sent=1
+            "$UBELIX_NOTIFY_BIN" finish "signal-TERM" --quiet >/dev/null 2>&1 || true; }
+        trap - TERM EXIT
+        kill -s TERM $$ 2>/dev/null || true
+    }
+
+    # SIGUSR1 is NOT terminal — it is the "your wall clock is nearly up" warning people
+    # request with --signal=B:USR1@300. Its DEFAULT action, however, is to terminate with
+    # 138, so re-raising it here would kill the job early. Report a warning and carry on;
+    # the job keeps running and the real end is still reported by the EXIT trap.
+    _ubn_on_usr1() {
+        _ubn_run_prev "${_UBN_PREV_USR1:-}"
+        "$UBELIX_NOTIFY_BIN" warn USR1 --quiet >/dev/null 2>&1 || true
+        return 0
     }
 
     trap '_ubn_on_exit' EXIT
-    trap '_ubn_on_signal TERM' TERM
-    trap '_ubn_on_signal USR1' USR1
+    trap '_ubn_on_term' TERM
+    trap '_ubn_on_usr1' USR1
 
     # Announce the start. `|| true` matters: the job script runs under `set -e`, and a
     # network blip reaching Telegram must not abort the actual work.
     "$UBELIX_NOTIFY_BIN" start --quiet >/dev/null 2>&1 || true
 fi
+
+fi   # _UBN_LOADED

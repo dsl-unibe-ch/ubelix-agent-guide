@@ -68,7 +68,7 @@ if [ "$MODE" = uninstall ]; then
     echo
     say "kept your config and any pending reaper jobs."
     say "config: $HOME/.config/ubelix-agent/notify.conf  (delete it yourself if you want)"
-    say "check for reapers still queued:  squeue --me --name=\$(echo notify-*)"
+    say "check for reapers still queued:  squeue --me | grep notify-"
     exit 0
 fi
 

@@ -9,6 +9,7 @@
 #   ubelix-notify.sh reap <jobid>             report a finished job (run by the reaper)
 #   ubelix-notify.sh start                    announce "started" (run by the in-job hook)
 #   ubelix-notify.sh finish <exitcode>        announce "ended"   (run by the in-job hook)
+#   ubelix-notify.sh warn <signal>            announce a non-terminal warning signal
 #   ubelix-notify.sh hook-path                print the path of the sourceable hook
 #
 # Options: --dry-run  print the message instead of sending it
@@ -47,13 +48,40 @@ STATE_DIR="${UBELIX_NOTIFY_STATE:-$HOME/.cache/ubelix-notify}"
 
 DRY=0; QUIET=0
 
+# Telegram's sendMessage cap is 4096 characters after entity parsing. Everything outside
+# the log tail (title, ids, partition, timings, memory) is short and bounded, so giving
+# the log block this much leaves comfortable headroom for the rest.
+LOG_BUDGET=2400
+
+# Any temp file holding the token is registered here and removed on EXIT and on every
+# signal. Removing it only after curl returns leaves it behind on Ctrl-C.
+_TMPFILES=()
+# shellcheck disable=SC2317
+_ubn_cleanup() { [ ${#_TMPFILES[@]} -gt 0 ] && rm -f "${_TMPFILES[@]}" 2>/dev/null; return 0; }
+trap _ubn_cleanup EXIT HUP INT TERM
+
+# tg_api <token> <method> [curl args...] — the token goes in a 0600 --config file, never
+# in argv, because `ps` on a shared compute node shows every argument to every user.
+tg_api() {
+    local token="$1" method="$2"; shift 2
+    local cfgfile
+    cfgfile=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-api.XXXXXX") || return 1
+    chmod 600 "$cfgfile"
+    _TMPFILES+=("$cfgfile")
+    printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" > "$cfgfile"
+    curl -sS --max-time 15 --config "$cfgfile" "$@"
+    local rc=$?
+    rm -f "$cfgfile"
+    return $rc
+}
+
 die()  { printf '%s%s%s\n' "$C_RED" "$*" "$C_OFF" >&2; exit 1; }
 warn() { printf '%s! %s%s\n' "$C_YEL" "$*" "$C_OFF" >&2; }
 say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
 note() { [ "$QUIET" = 1 ] || printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ----------------------------------------------------------------------- config
 #
@@ -80,6 +108,7 @@ reaper_partition=epyc2
 reaper_qos=job_gratis
 reaper_time=00:05:00
 reaper_mem=256M
+reap_wait=300
 mail_auto=1
 mail_type=END,FAIL,TIME_LIMIT
 '
@@ -218,6 +247,7 @@ tg_send() {
     # anyone running `ps` would otherwise read it straight off the command line.
     cfgfile=$(mktemp "${TMPDIR:-/tmp}/.ubnotify.XXXXXX") || return 1
     chmod 600 "$cfgfile"
+    _TMPFILES+=("$cfgfile")
     printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" > "$cfgfile"
 
     out=$(curl -sS --max-time "$(c timeout)" --retry 2 --retry-delay 2 \
@@ -276,23 +306,47 @@ deliver() {
 
 marker() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 
-# Record that the in-job hook already reported this job, and with what verdict, so the
-# reaper can stay quiet unless it disagrees.
-mark_reported() {
-    local jobid="$1" verdict="$2"
-    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
-    printf '%s\n' "$verdict" > "$(marker "$jobid")" 2>/dev/null || true
+# The marker is a two-phase claim, not a flag, and it holds "<status>\t<verdict>":
+#
+#   inflight  someone is delivering right now
+#   sent      delivered successfully — the other party should stay quiet
+#   failed    delivery was attempted and failed — the other party SHOULD send
+#
+# Recording only "reported" was wrong twice over: a failed send silenced the reaper (the
+# one path left that could still reach the user), and both parties could pass the check
+# before either wrote, producing two messages.
+
+# claim_marker <jobid> <verdict> — atomic. Exit 0 means we own the delivery.
+claim_marker() {
+    local jobid="$1" verdict="$2" f
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0   # no state dir: proceed unclaimed
+    f=$(marker "$jobid")
+    # set -C makes the redirect O_EXCL, so exactly one writer can win the race.
+    if ( set -o noclobber; printf 'inflight\t%s\n' "$verdict" >"$f" ) 2>/dev/null; then
+        return 0
+    fi
+    return 1
 }
 
-reported_verdict() {
-    local f; f=$(marker "$1")
-    [ -f "$f" ] && head -1 "$f" 2>/dev/null
+# settle_marker <jobid> <sent|failed> <verdict>
+settle_marker() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    printf '%s\t%s\n' "$2" "$3" > "$(marker "$1")" 2>/dev/null || true
 }
+
+marker_field() {
+    local f; f=$(marker "$1")
+    [ -f "$f" ] || return 1
+    head -1 "$f" 2>/dev/null | cut -f"$2"
+}
+marker_status()  { marker_field "$1" 1; }
+marker_verdict() { marker_field "$1" 2; }
 
 # Keep the marker directory from becoming an inode problem in $HOME.
 prune_markers() {
     [ -d "$STATE_DIR" ] || return 0
     find "$STATE_DIR" -maxdepth 1 -name '*.done' -mtime +7 -delete 2>/dev/null || true
+    find "$STATE_DIR" -maxdepth 1 -name 'reaper-*.err' -mtime +7 -delete 2>/dev/null || true
 }
 
 # --------------------------------------------------------------- message bodies
@@ -353,19 +407,65 @@ log_tail_block() {
     local n; n=$(c log_tail)
     case "$n" in ''|*[!0-9]*) return 0 ;; esac
     [ "$n" -gt 0 ] || return 0
+    # Telegram rejects sendMessage over 4096 CHARACTERS (counted after entity parsing),
+    # and log_tail is user-configurable, so neither the line count nor the line width is
+    # a bound on its own. Cap both, then trim whole escaped lines from the front until
+    # the block fits — a line boundary is the only place a cut cannot split an entity.
+    [ "$n" -gt 50 ] && n=50
     local f
     for f in "${UBELIX_NOTIFY_ERR:-}" "${UBELIX_NOTIFY_OUT:-}"; do
         [ -n "$f" ] && [ -r "$f" ] && [ -s "$f" ] || continue
         printf '\n<pre>'
-        tail -n "$n" "$f" | cut -c1-200 | html_escape
+        tail -n "$n" "$f" | cut -c1-200 | html_escape | awk -v budget="$LOG_BUDGET" '
+            { line[NR] = $0; len[NR] = length($0) + 1 }
+            END {
+                total = 0; start = NR + 1
+                for (i = NR; i >= 1; i--) {
+                    if (total + len[i] > budget) break
+                    total += len[i]; start = i
+                }
+                if (start > NR) start = NR      # always keep at least the last line
+                if (start > 1) print "... (earlier lines trimmed)"
+                for (i = start; i <= NR; i++) print line[i]
+            }'
         printf '</pre>\n'
         return 0
     done
 }
 
-# How many allocation rows does this job id have? More than one means it is an array,
-# and the interesting thing is the tally, not any single task.
-array_tasks() { sacct -j "$1" --allocations -n -P --format=JobID 2>/dev/null | grep -c '_'; }
+# How many allocation rows does this job id have? Counting only rows containing "_" was
+# wrong: a heterogeneous job numbers its components "12345+0", so its rows were never
+# counted, the code fell through to `head -1`, and a failed later component was reported
+# as a success. Count every allocation row and let the shape be detected separately.
+alloc_rows() {
+    sacct -j "$1" --allocations -n -P --format=JobID 2>/dev/null | sed '/^$/d' | wc -l
+}
+
+# "array" (12345_7) | "components" (12345+1) | "scalar"
+job_shape() {
+    local ids; ids=$(sacct -j "$1" --allocations -n -P --format=JobID 2>/dev/null)
+    case "$ids" in
+        *_*) printf 'array' ;;
+        *+*) printf 'components' ;;
+        *)   printf 'scalar' ;;
+    esac
+}
+
+# The worst state across every row — an array is only "succeeded" if all of it succeeded.
+worst_state() {
+    sacct -j "$1" --allocations -n -P --format=State 2>/dev/null \
+    | sed 's/ by .*//; s/+$//; /^$/d' \
+    | awk '
+        function rank(s) {
+            if (s == "OUT_OF_MEMORY" || s == "FAILED" || s == "NODE_FAIL" ||
+                s == "BOOT_FAIL"     || s == "TIMEOUT" || s == "DEADLINE") return 3
+            if (s == "CANCELLED" || s == "PREEMPTED" || s == "REVOKED")    return 2
+            if (s == "COMPLETED")                                          return 1
+            return 2
+        }
+        { r = rank($0); if (r > best) { best = r; s = $0 } }
+        END { if (s != "") print s }'
+}
 
 # "97 succeeded, 3 failed" — one line, whatever the array's size.
 array_tally() {
@@ -377,10 +477,10 @@ array_tally() {
 
 # Everything sacct knows, for a job that is already over.
 reap_body() {
-    local jobid="$1" f="$2" row ntasks
-    ntasks=$(array_tasks "$jobid")
-    if [ "${ntasks:-0}" -gt 1 ]; then
-        array_reap_body "$jobid" "$ntasks" "$f"
+    local jobid="$1" f="$2" row nrows
+    nrows=$(alloc_rows "$jobid")
+    if [ "${nrows:-1}" -gt 1 ]; then
+        multi_reap_body "$jobid" "$nrows" "$f"
         return
     fi
     row=$(sacct_row "$jobid")
@@ -418,25 +518,34 @@ reap_body() {
     } > "$f"
 }
 
-# One message for a whole array, however many tasks it had.
-array_reap_body() {
-    local jobid="$1" ntasks="$2" f="$3"
-    local name failed tally emoji
+# One message for a whole array or a whole heterogeneous job, however many parts it had.
+# The verdict is the WORST part, not the first one.
+multi_reap_body() {
+    local jobid="$1" nrows="$2" f="$3"
+    local name failed tally shape worst emoji word sev noun
     name=$(sacct -j "$jobid" --allocations -n -P --format=JobName 2>/dev/null | head -1)
     tally=$(array_tally "$jobid")
+    shape=$(job_shape "$jobid")
+    worst=$(worst_state "$jobid")
+    IFS=$'\t' read -r emoji word sev <<< "$(state_verdict "$worst")"
     failed=$(sacct -j "$jobid" --allocations -n -P --format=State 2>/dev/null \
-             | sed 's/ by .*//' | grep -cvx 'COMPLETED')
+             | sed 's/ by .*//; s/+$//; /^$/d' | grep -cvx 'COMPLETED')
 
-    if [ "${failed:-0}" -eq 0 ]; then emoji=$'\xe2\x9c\x85'; else emoji=$'\xe2\x9d\x8c'; fi
+    case "$shape" in
+        array)      noun="tasks" ;;
+        components) noun="components" ;;
+        *)          noun="parts" ;;
+    esac
 
     {
-        printf '%s <b>%s</b> array finished\n' "$emoji" "$(printf '%s' "${name:-?}" | html_escape)"
-        printf 'job <code>%s</code> \xc2\xb7 %s tasks\n' "$jobid" "$ntasks"
+        printf '%s <b>%s</b> %s finished\n' "$emoji" \
+            "$(printf '%s' "${name:-?}" | html_escape)" "$shape"
+        printf 'job <code>%s</code> \xc2\xb7 %s %s\n' "$jobid" "$nrows" "$noun"
         printf '%s\n' "$tally"
         if [ "${failed:-0}" -gt 0 ]; then
-            printf '\nfailed tasks:\n<pre>'
+            printf '\nnot completed:\n<pre>'
             sacct -j "$jobid" --allocations -n -P --format=JobID,State 2>/dev/null \
-                | sed 's/ by .*//' | awk -F'|' '$2 != "COMPLETED" { print $1 "  " $2 }' \
+                | sed 's/ by .*//' | awk -F'|' '$2 != "COMPLETED" && $1 != "" { print $1 "  " $2 }' \
                 | head -20 | html_escape
             printf '</pre>\n'
         fi
@@ -527,16 +636,28 @@ cmd_send_finish() {
     if [ -n "${UBELIX_NOTIFY_T0:-}" ] && [ "$floor" -gt 0 ]; then
         local ran=$(( $(date +%s) - UBELIX_NOTIFY_T0 ))
         if [ "$ran" -lt "$floor" ] && [ "$exitcode" = 0 ]; then
+            # Deliberate silence, so record it as delivered: the reaper does not know
+            # about min_seconds and would otherwise announce the job anyway.
             note "ran ${ran}s < min_seconds=${floor} — staying quiet"
-            [ -n "$jid" ] && mark_reported "$jid" "ok"
+            [ -n "$jid" ] && { claim_marker "$jid" ok >/dev/null 2>&1; settle_marker "$jid" sent ok; }
             return 0
         fi
     fi
 
+    local verdict=bad
+    [ "$exitcode" = 0 ] && verdict=ok
+
     if [ "$exitcode" = 0 ]; then
-        should_notify end || { [ -n "$jid" ] && mark_reported "$jid" "ok"; return 0; }
+        should_notify end || { [ -n "$jid" ] && { claim_marker "$jid" ok >/dev/null 2>&1; settle_marker "$jid" sent ok; }; return 0; }
     else
-        should_notify end || should_notify fail || { [ -n "$jid" ] && mark_reported "$jid" "bad"; return 0; }
+        should_notify end || should_notify fail || { [ -n "$jid" ] && { claim_marker "$jid" bad >/dev/null 2>&1; settle_marker "$jid" sent bad; }; return 0; }
+    fi
+
+    # Claim BEFORE delivering. Delivery can block for timeout x retries, and the reaper
+    # reading an absent marker during that window is exactly how a duplicate happened.
+    if [ -n "$jid" ] && ! claim_marker "$jid" "$verdict"; then
+        note "job $jid is already being reported by someone else"
+        return 0
     fi
 
     local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || die "mktemp failed"
@@ -545,9 +666,33 @@ cmd_send_finish() {
     local rc=$?
     rm -f "$f"
 
-    # Claim the job even if delivery failed: a failed send is not a reason for the reaper
-    # to duplicate a message the user may yet receive on the mail backstop.
-    [ -n "$jid" ] && mark_reported "$jid" "$([ "$exitcode" = 0 ] && echo ok || echo bad)"
+    # Record the OUTCOME, not merely the attempt. A failed send must leave the reaper
+    # free to try again — it is the last path to the user once this shell is gone.
+    if [ -n "$jid" ]; then
+        if [ "$rc" -eq 0 ]; then settle_marker "$jid" sent "$verdict"
+        else                    settle_marker "$jid" failed "$verdict"; fi
+    fi
+    return $rc
+}
+
+# A non-terminal warning: the job is still running. Deliberately writes NO marker, since
+# the end has not happened yet and the EXIT trap still owes us a real report.
+cmd_send_warning() {
+    local sig="${1:-USR1}"
+    should_notify start || should_notify end || return 0
+    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || return 1
+    {
+        printf '\xe2\x9a\xa0\xef\xb8\x8f <b>%s</b> got a %s warning\n' \
+            "$(printf '%s' "${SLURM_JOB_NAME:-?}" | html_escape)" "$sig"
+        printf 'job <code>%s</code> \xc2\xb7 still running\n' "${SLURM_JOB_ID:-?}"
+        [ -n "${UBELIX_NOTIFY_T0:-}" ] && \
+            printf 'running for %s\n' "$(secs_to_human $(( $(date +%s) - UBELIX_NOTIFY_T0 )))"
+        [ -n "${SLURM_JOB_END_TIME:-}" ] && \
+            printf 'wall clock ends %s\n' "$(date -d "@${SLURM_JOB_END_TIME}" '+%H:%M' 2>/dev/null || echo '?')"
+    } > "$f"
+    deliver "job ${SLURM_JOB_ID:-?} warning: $sig" "$f"
+    local rc=$?
+    rm -f "$f"
     return $rc
 }
 
@@ -558,36 +703,50 @@ cmd_reap() {
 
     # sacct does not write the terminal state the instant the job ends; Slurm's own
     # mailwrapper.sh sleeps 20s for exactly this reason. Poll instead of guessing.
+    local budget; budget=$(c reap_wait)
+    case "$budget" in ''|*[!0-9]*) budget=300 ;; esac
     local state="" waited=0
-    while [ "$waited" -lt 180 ]; do
+    while [ "$waited" -lt "$budget" ]; do
         state=$(sacct_state "$jobid")
         [ -n "$state" ] && is_terminal_state "$state" && break
         sleep 10; waited=$((waited + 10))
     done
-    if [ -z "$state" ]; then
-        warn "sacct knows nothing about job $jobid after ${waited}s"
-        return 1
-    fi
-    if ! is_terminal_state "$state"; then
-        warn "job $jobid is still $state after ${waited}s — not reporting"
-        return 1
+
+    # Giving up silently is the one thing this job must never do: it exists precisely for
+    # the jobs that nothing else can report. If accounting will not answer, say so.
+    if [ -z "$state" ] || ! is_terminal_state "$state"; then
+        reap_fallback "$jobid" "$state" "$waited"
+        return $?
     fi
 
     local emoji word sev
     IFS=$'\t' read -r emoji word sev <<< "$(state_verdict "$state")"
 
-    # The hook already spoke. Stay quiet unless sacct disagrees with what it claimed —
-    # a job that exits 0 and is then recorded OUT_OF_MEMORY is exactly the case where a
-    # second, corrected message is worth the noise.
-    local claimed; claimed=$(reported_verdict "$jobid")
-    if [ -n "$claimed" ]; then
-        if [ "$claimed" = "$sev" ] || { [ "$claimed" = ok ] && [ "$sev" = ok ]; }; then
-            note "hook already reported job $jobid as $claimed — nothing to add"
-            rm -f "$(marker "$jobid")"
-            return 0
-        fi
-        note "hook said '$claimed', sacct says '$state' — sending a correction"
-    fi
+    # Resolve against whatever the hook claimed. An in-flight claim means the hook is
+    # mid-delivery, so wait for it to settle rather than racing it.
+    local st vd spun=0
+    st=$(marker_status "$jobid" 2>/dev/null || true)
+    vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+    while [ "$st" = inflight ] && [ "$spun" -lt 60 ]; do
+        sleep 5; spun=$((spun + 5))
+        st=$(marker_status "$jobid" 2>/dev/null || true)
+        vd=$(marker_verdict "$jobid" 2>/dev/null || true)
+    done
+
+    case "$st" in
+        sent)
+            if [ "$vd" = "$sev" ]; then
+                note "hook already delivered job $jobid as $vd — nothing to add"
+                rm -f "$(marker "$jobid")"
+                return 0
+            fi
+            note "hook delivered '$vd', sacct says '$state' — sending a correction" ;;
+        failed)
+            note "the hook could not deliver job $jobid — reporting it here instead" ;;
+        inflight)
+            note "the hook claimed job $jobid but never settled — assuming it died" ;;
+        *)  : ;;
+    esac
 
     should_notify end || should_notify fail || { note "end notifications are off"; return 0; }
 
@@ -595,14 +754,49 @@ cmd_reap() {
     reap_body "$jobid" "$f"
     deliver "job $jobid ${word}" "$f"
     local rc=$?
-    rm -f "$f" "$(marker "$jobid")"
+    rm -f "$f"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$(marker "$jobid")"
+    else
+        # Leave evidence behind rather than a clean slate we would misread next time.
+        settle_marker "$jobid" failed "$sev"
+    fi
     prune_markers
+    return $rc
+}
+
+# Accounting never produced a terminal state. Report what little is known rather than
+# vanishing: "I do not know how it ended" is far more useful to the user than silence.
+reap_fallback() {
+    local jobid="$1" state="${2:-}" waited="$3"
+    warn "sacct gave no terminal state for job $jobid after ${waited}s"
+    should_notify end || should_notify fail || return 1
+
+    local st vd
+    st=$(marker_status "$jobid" 2>/dev/null || true)
+    if [ "$st" = sent ]; then
+        note "the hook already reported it; not adding an accounting warning"
+        rm -f "$(marker "$jobid")"
+        return 0
+    fi
+
+    local f; f=$(mktemp "${TMPDIR:-/tmp}/.ubnotify-msg.XXXXXX") || return 1
+    {
+        printf '\xe2\x9d\x93 <b>job %s</b> ended, outcome unknown\n' "$jobid"
+        printf 'Slurm accounting did not report a final state within %ss.\n' "$waited"
+        [ -n "$state" ] && printf 'last seen: %s\n' "$(printf '%s' "$state" | html_escape)"
+        printf '\ncheck it with:\n<pre>sacct -j %s --format=JobID,State,Elapsed,MaxRSS</pre>\n' "$jobid"
+    } > "$f"
+    deliver "job $jobid ended, outcome unknown" "$f"
+    local rc=$?
+    rm -f "$f"
+    [ "$rc" -eq 0 ] && settle_marker "$jobid" sent unknown
     return $rc
 }
 
 # Submit the companion job that reports the truth when the hook cannot.
 arm_reaper() {
-    local jobid="$1" args rid
+    local jobid="$1" rid
     [ "$(c reaper)" = 1 ] || { note "reaper disabled in config"; return 0; }
     have sbatch || { warn "no sbatch here — cannot arm the reaper"; return 1; }
 
@@ -764,7 +958,7 @@ EOF
         # Verify before writing: a bad token stored is a notification system that is
         # silently dead until the day you need it.
         local who
-        who=$(curl -sS --max-time 15 "https://api.telegram.org/bot${token}/getMe" 2>&1)
+        who=$(tg_api "$token" getMe 2>&1)
         case "$who" in
             *'"ok":true'*) say "  bot: $(printf '%s' "$who" | sed -n 's/.*"username":"\([^"]*\)".*/@\1/p')" ;;
             *) die "Telegram rejected that token: $(printf '%s' "$who" | head -c 200)" ;;
@@ -777,7 +971,7 @@ EOF
             # either gets a 409 or briefly steals them from that consumer. A webhook is
             # detectable, so say so plainly instead of failing with a confusing error.
             local hook
-            hook=$(curl -sS --max-time 15 "https://api.telegram.org/bot${token}/getWebhookInfo" 2>/dev/null \
+            hook=$(tg_api "$token" getWebhookInfo 2>/dev/null \
                    | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
             if [ -n "$hook" ]; then
                 warn "this bot already has a webhook: $hook"
@@ -791,7 +985,7 @@ Find the chat id in that integration's own config or run history, or message
             say "  looking for a message from you..."
             local tries=0 updates
             while [ "$tries" -lt 12 ]; do
-                updates=$(curl -sS --max-time 15 "https://api.telegram.org/bot${token}/getUpdates" 2>/dev/null)
+                updates=$(tg_api "$token" getUpdates 2>/dev/null)
                 chat=$(printf '%s' "$updates" | sed -n 's/.*"chat":{"id":\(-\{0,1\}[0-9]*\).*/\1/p' | head -1)
                 [ -n "$chat" ] && break
                 [ "$tries" = 0 ] && say "  send your bot a message now (any text), I am waiting..."
@@ -882,6 +1076,7 @@ case "$CMD" in
     watch)     cmd_watch "$@" ;;
     reap)      cmd_reap "$@" ;;
     start)     cmd_send_start ;;
+    warn)      cmd_send_warning "$@" ;;
     finish)    cmd_send_finish "$@" ;;
     hook-path) printf '%s\n' "$HERE/../templates/notify-hook.sh" ;;
     ''|-h|--help|help) usage; exit 0 ;;
