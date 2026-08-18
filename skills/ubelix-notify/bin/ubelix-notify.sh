@@ -350,13 +350,34 @@ attempt_id() { printf '%s' "${1:-${SLURM_RESTART_COUNT:-0}}"; }
 # marker <jobid> [attempt]
 marker() { printf '%s/%s.%s.done' "$STATE_DIR" "$1" "$(attempt_id "${2:-}")"; }
 
-# The highest attempt that has a marker, or empty if none has. The reaper runs after the
-# job is over and does not inherit SLURM_RESTART_COUNT, so it asks the filesystem which
-# attempt actually spoke last.
+# The highest attempt that has a marker, or empty if none has.
+#
+# This CANNOT prove which attempt was last. An attempt that is SIGKILLed — OOM, scancel,
+# node failure — never runs its exit trap and so never writes a marker at all, and this
+# then reports the previous attempt, whose verdict suppressed the very report the reaper
+# exists to make. It is a fallback only.
 latest_attempt() {
     ls -1 "$STATE_DIR/$1".*.done 2>/dev/null \
     | sed 's|.*/[^/]*\.\([0-9][0-9]*\)\.done$|\1|' \
     | sort -n | tail -1
+}
+
+# Slurm accounting knows how many times a job was requeued whether or not the attempt
+# lived long enough to say anything. That makes it the authority on which attempt was
+# last; the marker scan only knows which attempt managed to speak.
+accounting_attempt() {
+    have sacct || return 1
+    sacct -j "$1" --allocations -n -P --format=Restarts 2>/dev/null \
+    | sed '/^$/d' | head -1
+}
+
+# final_attempt <jobid> — accounting first, marker scan as a fallback.
+final_attempt() {
+    local a; a=$(accounting_attempt "$1" 2>/dev/null)
+    case "$a" in
+        ''|*[!0-9]*) a=$(latest_attempt "$1") ;;
+    esac
+    printf '%s' "$a"
 }
 
 # The marker records what happened, and holds "<status>\t<verdict>":
@@ -814,12 +835,12 @@ cmd_reap() {
     # Ask which attempt spoke last rather than assuming attempt 0: after a requeue the
     # only marker that describes this run is the newest one.
     local st vd spun=0 att
-    att=$(latest_attempt "$jobid")
+    att=$(final_attempt "$jobid")
     st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
     vd=$(marker_verdict "$jobid" "$att" 2>/dev/null || true)
     while [ "$st" = inflight ] && [ "$spun" -lt 60 ]; do
         sleep 5; spun=$((spun + 5))
-        att=$(latest_attempt "$jobid")
+        att=$(final_attempt "$jobid")
         st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
         vd=$(marker_verdict "$jobid" "$att" 2>/dev/null || true)
     done
@@ -865,7 +886,7 @@ reap_fallback() {
 
     # The fallback is a delivery too, so it takes the same lock as every other sender.
     local st att
-    att=$(latest_attempt "$jobid")
+    att=$(final_attempt "$jobid")
     st=$(marker_status "$jobid" "$att" 2>/dev/null || true)
     if [ "$st" = sent ]; then
         note "the hook already reported it; not adding an accounting warning"

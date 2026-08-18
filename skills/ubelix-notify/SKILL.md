@@ -51,7 +51,10 @@ So if the hook and the reaper genuinely race, you get the message twice. If eith
 fails, you still get it once.
 
 **Requeued jobs report every attempt.** `--requeue` keeps the same `SLURM_JOB_ID`, so
-markers are keyed by job id *and* `SLURM_RESTART_COUNT`. A preempted first attempt and the
+markers are keyed by job id *and* `SLURM_RESTART_COUNT`. Which attempt was the last one
+comes from Slurm accounting (`sacct --format=Restarts`), not from the markers on disk —
+an attempt that is OOM-killed never runs its exit trap and so leaves no marker at all,
+and trusting the files would report the *previous* attempt and suppress the report. A preempted first attempt and the
 run that finally succeeds are separate events and you hear about both. Keying on the id
 alone meant the first attempt's message silenced every later one — the normal case on
 `job_gpu_preemptable`, which requeues from the beginning.

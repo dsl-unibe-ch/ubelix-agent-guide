@@ -149,7 +149,8 @@ calls() { sed 's/#.*//' "$TMP/lib.sh" | grep -c "[^a-z_]$1\b"; }
 for fn in slurm_elapsed_secs secs_to_human state_verdict is_terminal_state \
           should_notify array_allows html_escape step_maxrss marker_status \
           marker_verdict settle_marker worst_state job_shape \
-          alloc_rows overall_state attempt_id latest_attempt; do
+          alloc_rows overall_state attempt_id latest_attempt final_attempt \
+          accounting_attempt; do
     n=$(calls "$fn")
     if [ "${n:-0}" -ge 1 ]; then ok; else bad "$fn has no caller" ">=1 call" "$n"; fi
 done
@@ -289,6 +290,27 @@ unset SLURM_RESTART_COUNT
 is "reaper resolves the last attempt" "1"    "$(latest_attempt 904)"
 is "and reads that attempt's verdict"  "ok"  "$(marker_verdict 904 "$(latest_attempt 904)")"
 is "no marker at all -> empty"         ""    "$(latest_attempt 90999)"
+
+echo "== the final attempt may die before writing any marker =="
+# The reaper exists for SIGKILL. An attempt that is OOM-killed never runs its exit trap
+# and so writes NOTHING, which made the marker scan report the previous attempt — whose
+# verdict then suppressed the very report the reaper was submitted to make.
+# Slurm accounting knows about the requeue whether or not the attempt lived to speak.
+rm -rf "$UBELIX_NOTIFY_STATE"; mkdir -p "$UBELIX_NOTIFY_STATE"
+SLURM_RESTART_COUNT=0; settle_marker 905 sent bad     # attempt 0 was preempted, reported
+unset SLURM_RESTART_COUNT
+# attempt 1 ran and was OOM-killed: no 905.1.done is ever written
+sacct() { case "$*" in *Restarts*) echo 1 ;; *) echo "" ;; esac; }
+is "markers alone see only attempt 0" "0" "$(latest_attempt 905)"
+is "accounting knows about attempt 1" "1" "$(accounting_attempt 905)"
+is "final attempt comes from accounting" "1" "$(final_attempt 905)"
+# ...so the reaper looks up attempt 1, finds no marker, and is free to report.
+is "no marker for the final attempt" "" "$(marker_status 905 "$(final_attempt 905)" 2>/dev/null)"
+
+# When accounting is unavailable the marker scan must still answer.
+sacct() { return 1; }
+is "falls back to the marker scan" "0" "$(final_attempt 905)"
+unset -f sacct
 
 echo "== a duplicate is the accepted cost; silence is not =="
 # With no mutual exclusion, two senders that both observe no completed marker will both

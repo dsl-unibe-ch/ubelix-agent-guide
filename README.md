@@ -149,9 +149,13 @@ preemption on `job_gpu_preemptable`, node failure. So `submit` also arms a "reap
 1-CPU, 256 MB companion job held on `--dependency=afterany` that starts only once the
 watched job is over, reads `sacct`, and reports what actually happened.
 
-The two paths deduplicate, so a normal job sends one message — and when the in-job hook
-and `sacct` disagree, the reaper sends a correction. Slurm's own `--mail-type` stays on
-underneath as a backstop that survives this toolkit being broken.
+The two paths coordinate through advisory, per-attempt markers, so a normal job usually
+sends one message. A genuine race may produce a duplicate; that is deliberate, because
+silence after failed coordination is worse. Requeued attempts remain separate even though
+they share a job id, and the reaper reads Slurm's restart count so a final SIGKILL cannot
+inherit an earlier attempt's marker. When the hook and `sacct` disagree, the reaper sends
+a correction. Slurm's own `--mail-type` stays on underneath as a backstop that survives
+this toolkit being broken.
 
 It installs on its own, without the rest of this guide:
 
