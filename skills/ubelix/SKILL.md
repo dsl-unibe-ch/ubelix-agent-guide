@@ -84,6 +84,9 @@ non-obvious parts: explicit `--mem` and `--nodes`, log paths that exist,
 - [templates/gpu-job.sh](templates/gpu-job.sh)
 - [templates/array-job.sh](templates/array-job.sh)
 - [templates/smoke-test.sh](templates/smoke-test.sh)
+- [templates/build-container.sh](templates/build-container.sh) — builds a `.sif`
+  from a `.def`, with `APPTAINER_TMPDIR`/`CACHEDIR` off `$HOME`. Building a
+  container is compute *and* a quota trap; do not do it by hand.
 
 The commands below ship with this skill too, in [bin/](bin/). Use them from `PATH` if the
 guide is installed globally, otherwise call them from that directory.

@@ -36,7 +36,11 @@ Check `SLURM_JOB_END_TIME` before starting anything long inside one.
 7. **Keep bulk data out of `$HOME`.** It has a ~1M **file count** quota that breaks long
    before the 1 TB size quota. Conda envs, pip caches, `node_modules`, datasets and
    checkpoints go in a workspace (`/storage/research/<project>`) or scratch
-   (`/scratch/network/users/$USER`).
+   (`/scratch/network/users/$USER`). `apptainer build` is the trap that is easiest to miss:
+   `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` default to `$HOME` and a build unpacks tens
+   of thousands of files into them, so it dies mid-build on the inode quota. Redirect both,
+   or just use `skills/ubelix/templates/build-container.sh`, which does it and submits the
+   build as a job.
 8. **Never submit a job from `/tmp`.** `/tmp`, `/var/tmp` and `/scratch/local` are
    node-local — the compute node running your job sees a *different* directory. The job
    then reports `COMPLETED` with no output at all. Job scripts, log paths and inputs must

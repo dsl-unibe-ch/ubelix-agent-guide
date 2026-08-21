@@ -288,11 +288,32 @@ explicitly:
 apptainer exec --nv --bind /storage:/storage image.sif python train.py
 ```
 
+### A build dies partway with `no space left on device` or `disk quota exceeded`
+
+Almost always `$HOME`'s **file count** quota, not bytes — `df` will show the filesystem is
+nowhere near full. `apptainer build` unpacks the whole container filesystem into
+`APPTAINER_TMPDIR` and caches layers in `APPTAINER_CACHEDIR`, both of which default to
+`$HOME`, and a base image is easily tens of thousands of inodes. Redirect both *before*
+building:
+
+```bash
+export APPTAINER_TMPDIR=/scratch/network/users/$USER/apptainer/tmp
+export APPTAINER_CACHEDIR=/scratch/network/users/$USER/apptainer/cache
+mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+```
+
+Check the damage with `ubelix-cleanup.sh`, and use `templates/build-container.sh`, which
+sets both and submits the build as a job.
+
 ### `FATAL: While performing build: ... %post section: exit status 1`, or `fakeroot failed: a shared library is likely missing`
 
-You cannot build a container from a definition file as an unprivileged user here. Build the
-`.sif` elsewhere (a machine where you have root, or a remote builder), or use `--sandbox`
-for iteration, or pull a prebuilt image.
+This is **not** "you cannot build containers here" — `apptainer build --fakeroot` works on
+UBELIX and is the normal way to build. Read the actual `%post` output above the FATAL line;
+it is usually an ordinary failure inside your recipe (a package that does not exist, a
+network fetch, a missing build dependency), not a privilege problem.
+
+If `%post` really does need something fakeroot cannot give it, iterate with `--sandbox`,
+build where you have real root and copy the `.sif` over, or pull a prebuilt image.
 
 ### `FATAL: container creation failed: mount hook function failure: mount /tmp/...`
 
