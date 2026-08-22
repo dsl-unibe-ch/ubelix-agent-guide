@@ -109,7 +109,7 @@ reaper_qos=job_gratis
 reaper_time=00:15:00
 reaper_mem=256M
 reap_wait=300
-mail_auto=1
+mail_auto=0
 mail_type=END,FAIL,TIME_LIMIT
 '
 
