@@ -125,14 +125,41 @@ human_int() { awk -v n="$1" 'BEGIN { if (n == "?") { print "?" } else printf "%'
 
 # --------------------------------------------------------------------- submit
 
+# A free account/partition/QoS for the census, read from live state rather than written
+# down (AGENTS.md rule 2). The default partition, a free account (gratis first; never
+# paygo, which bills), and a QoS that partition accepts and that allows two hours.
+pick_census_triple() {
+    local part acct q
+    have sinfo || return 1
+    part=$(part_lines | sed -n 's/.*PartitionName=\([^ ]*\).*Default=YES.*/\1/p' | head -n1)
+    [ -n "$part" ] || return 1
+    for acct in gratis $(user_accounts | grep -vx gratis); do
+        [ "$acct" = paygo ] && continue
+        for q in $(assoc_lines | awk -F'|' -v a="$acct" '$1 == a { print $2 }' | tr ',' ' '); do
+            printf '%s\n' "$(part_field "$part" AllowQos)" | tr ',' '\n' | grep -qx "$q" || continue
+            local lim; lim=$(effective_time_limit "$part" "$q")
+            [ "$lim" -lt 0 ] || [ "$lim" -ge 7200 ] || continue
+            printf '%s %s %s\n' "$acct" "$part" "$q"; return 0
+        done
+    done
+    return 1
+}
+
 if [ "$MODE" = submit ]; then
+    read -r C_ACCT C_PART C_QOS <<< "$(pick_census_triple)"
+    if [ -z "${C_QOS:-}" ]; then
+        echo "no free account/QoS on the default partition allows a 2-hour job;" >&2
+        echo "run ubelix-facts.sh and submit the census by hand." >&2
+        exit 1
+    fi
+    echo "census job: account=$C_ACCT partition=$C_PART qos=$C_QOS"
     JOB="$HOME/.ubelix-inode-scan.sh"
     cat > "$JOB" <<EOF
 #!/bin/bash
 #SBATCH --job-name=inode-census
-#SBATCH --account=gratis
-#SBATCH --partition=epyc2
-#SBATCH --qos=job_gratis
+#SBATCH --account=$C_ACCT
+#SBATCH --partition=$C_PART
+#SBATCH --qos=$C_QOS
 #SBATCH --time=02:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

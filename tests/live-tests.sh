@@ -249,12 +249,23 @@ else
     skip "node-config limits" "no job_gratis"
 fi
 
-echo "a comma-separated partition list is legal"
-if have_qos job_gratis && partition_exists bdw; then
-    check "--partition=epyc2,bdw" --account=gratis --partition=epyc2,bdw --qos=job_gratis \
+echo "a GPU partition needs a typed GPU request, alone or in a --partition list"
+if have_qos job_gratis && partition_exists gpu; then
+    check "gpu partition, no GPU request" --account=gratis --partition=gpu --qos=job_gratis \
         --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G
+    check "--partition=epyc2,gpu, no GPU request" --account=gratis --partition=epyc2,gpu \
+        --qos=job_gratis --time=00:10:00 --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G
 else
-    skip "partition list" "needs job_gratis and bdw"
+    skip "GPU partition without a GPU request" "needs job_gratis and gpu"
+fi
+_t=$(partition_gpu_types gpu-invest | head -n1)
+if have_qos job_gpu_preemptable && partition_exists gpu-invest && partition_exists gpu \
+   && [ -n "$_t" ]; then
+    check "--partition=gpu-invest,gpu with a GPU" --account=gratis --partition=gpu-invest,gpu \
+        --qos=job_gpu_preemptable --gres=gpu:$_t:1 --time=00:10:00 --nodes=1 --ntasks=1 \
+        --cpus-per-task=1 --mem=1G
+else
+    skip "GPU partition list" "needs job_gpu_preemptable, gpu and gpu-invest"
 fi
 
 echo "malformed resource counts must be rejected, valid ranges must not"

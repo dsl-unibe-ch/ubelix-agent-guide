@@ -194,6 +194,18 @@ else
         else
             fail "qos '$QOS' is not allowed on partition '$PART'" "allowed there: $allow"
         fi
+        # Slurm's handling of a QoS that only some list members accept is inconsistent:
+        # gpu-invest,gpu with job_gpu_preemptable is accepted, gpu,gpu-invest with
+        # job_gratis is not. Too irregular to predict, so flag it rather than guess.
+        for _p in $(printf '%s' "$PART_LIST" | tr ',' ' '); do
+            [ "$_p" = "$PART" ] && continue
+            partition_exists "$_p" || continue
+            _a=$(part_field "$_p" AllowQos)
+            [ "$_a" = ALL ] && continue
+            printf '%s\n' "$_a" | tr ',' '\n' | grep -qx "$QOS" || \
+                warn "qos '$QOS' is not allowed on listed partition '$_p'" \
+                     "Slurm may reject the whole list; drop '$_p' or pick a qos both accept"
+        done
     fi
     if user_qos | grep -qx "$QOS"; then
         ok "you hold qos $QOS"
@@ -289,11 +301,20 @@ if [ -n "$GRES" ]; then
              "available: $(printf '%s' "$GPU_TYPES" | tr '\n' ' ')"
     fi
 
-elif [ -n "$GPU_TYPES" ]; then
-    if [ -n "$(g gpus)" ] || [ -n "$(g gpus-per-node)" ]; then
-        warn "using --gpus rather than --gres" "--gres=gpu:<type>:<n> is what UBELIX documents"
-    else
-        warn "GPU partition '$PART' but no --gres" "the job will run with no GPU allocated"
+elif [ -n "$(g gpus)" ] || [ -n "$(g gpus-per-node)" ]; then
+    warn "using --gpus rather than --gres" "--gres=gpu:<type>:<n> is what UBELIX documents"
+else
+    # The submit filter rejects any GPU partition without a typed GPU request ("You must
+    # request a GPU type to run in the gpu partition"), and that holds for every member of
+    # a --partition list, not just the first.
+    _gp=""
+    for _p in $(printf '%s' "$PART_LIST" | tr ',' ' '); do
+        partition_exists "$_p" || continue
+        [ -n "$(partition_gpu_types "$_p")" ] && _gp="$_gp $_p"
+    done
+    if [ -n "$_gp" ]; then
+        fail "GPU partition(s)${_gp} but no GPU request" \
+             "Slurm rejects this: add --gres=gpu:<type>:<n>, or use a CPU partition"
     fi
 fi
 
