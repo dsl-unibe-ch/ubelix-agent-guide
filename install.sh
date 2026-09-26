@@ -4,6 +4,7 @@
 #   ./install.sh                     global install for the current user (default)
 #   ./install.sh --dsl               ...and the DSL-specific layer
 #   ./install.sh --no-notify         skip the job-notification layer (installed by default)
+#   ./install.sh --no-permissions    do not add the agent-scancel.sh allow rule to Claude Code
 #   ./install.sh --project <path>    drop agent files into one project
 #   ./install.sh --dry-run           show what would change, touch nothing
 #   ./install.sh --uninstall         undo a global install
@@ -13,6 +14,7 @@
 #   ~/.claude/skills/ubelix[-dsl,-notify]  symlink — discovered by Claude Code AND Copilot
 #   ~/.claude/CLAUDE.md          marked block importing AGENTS.md and your preferences
 #   ~/.codex/AGENTS.md           marked block with both inlined (Codex has no skill lookup)
+#   ~/.claude/settings.json      one allow rule, Bash(agent-scancel.sh *), merged with jq
 #
 # Project install (--project) merges the same rules into that project's AGENTS.md,
 # CLAUDE.md and .github/copilot-instructions.md, and copies the self-contained skill to
@@ -38,10 +40,11 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 
 PREFS="$HOME/.config/ubelix-agent/preferences.md"
 
-MODE=global; PROJECT=""; WITH_DSL=0; WITH_NOTIFY=1; DRY=0; SEED=1
+MODE=global; PROJECT=""; WITH_DSL=0; WITH_NOTIFY=1; DRY=0; SEED=1; WITH_PERMS=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-seed)   SEED=0 ;;
+        --no-permissions) WITH_PERMS=0 ;;
         --global)    MODE=global ;;
         --project)   MODE=project; PROJECT="${2:-}"; shift
                      [ -n "$PROJECT" ] || { echo "--project needs a path" >&2; exit 2; } ;;
@@ -50,7 +53,7 @@ while [ $# -gt 0 ]; do
         --no-notify) WITH_NOTIFY=0 ;;
         --dry-run|-n) DRY=1 ;;
         --uninstall) MODE=uninstall ;;
-        -h|--help)   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)   sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -145,6 +148,48 @@ strip_block() {
     fi
 }
 
+# Claude Code blocks plain scancel in auto mode, because it cannot tell the agent's jobs
+# from the user's own. agent-scancel.sh can (it only cancels jobs tagged ubelix-agent), so
+# that one command is allowed instead. Edited with jq, never by hand: a settings.json that
+# fails to parse silently disables every setting in it, so an unparsable file is left alone.
+CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+SCANCEL_RULE='Bash(agent-scancel.sh *)'
+
+claude_allow() {
+    command -v jq >/dev/null 2>&1 || {
+        say "no jq: add \"$SCANCEL_RULE\" to permissions.allow in $CLAUDE_SETTINGS yourself"
+        return 0; }
+    if [ -f "$CLAUDE_SETTINGS" ]; then
+        jq -e . "$CLAUDE_SETTINGS" >/dev/null 2>&1 || {
+            echo "  $CLAUDE_SETTINGS does not parse; left alone" >&2; return 0; }
+        if jq -e --arg r "$SCANCEL_RULE" '(.permissions.allow // []) | index($r)' \
+                "$CLAUDE_SETTINGS" >/dev/null; then
+            say "already allowed: $SCANCEL_RULE"; return 0
+        fi
+        backup "$CLAUDE_SETTINGS"
+    fi
+    act "allow $SCANCEL_RULE in $CLAUDE_SETTINGS"
+    [ "$DRY" = 0 ] || return 0
+    mkdir -p "$(dirname -- "$CLAUDE_SETTINGS")"
+    { [ -f "$CLAUDE_SETTINGS" ] && cat "$CLAUDE_SETTINGS" || echo '{}'; } \
+        | jq --arg r "$SCANCEL_RULE" '.permissions.allow = ((.permissions.allow // []) + [$r])' \
+        > "$CLAUDE_SETTINGS.tmp.$$" && mv "$CLAUDE_SETTINGS.tmp.$$" "$CLAUDE_SETTINGS"
+}
+
+claude_disallow() {
+    [ -f "$CLAUDE_SETTINGS" ] && command -v jq >/dev/null 2>&1 || return 0
+    jq -e --arg r "$SCANCEL_RULE" '(.permissions.allow // []) | index($r)' \
+        "$CLAUDE_SETTINGS" >/dev/null 2>&1 || return 0
+    backup "$CLAUDE_SETTINGS"
+    act "remove $SCANCEL_RULE from $CLAUDE_SETTINGS"
+    [ "$DRY" = 0 ] || return 0
+    jq --arg r "$SCANCEL_RULE" '.permissions.allow -= [$r]
+            | if .permissions.allow == [] then del(.permissions.allow) else . end
+            | if .permissions == {} then del(.permissions) else . end' \
+        "$CLAUDE_SETTINGS" > "$CLAUDE_SETTINGS.tmp.$$" \
+        && mv "$CLAUDE_SETTINGS.tmp.$$" "$CLAUDE_SETTINGS"
+}
+
 # ------------------------------------------------------------------- uninstall
 
 if [ "$MODE" = uninstall ]; then
@@ -163,6 +208,7 @@ if [ "$MODE" = uninstall ]; then
     done
     strip_block "$HOME/.claude/CLAUDE.md"
     strip_block "$HOME/.codex/AGENTS.md"
+    claude_disallow
     [ -f "$PREFS" ] && say "kept your preferences: $PREFS  (delete it yourself if you want)"
     if [ -f "$HOME/.config/ubelix-agent/notify.conf" ]; then
         say "kept your notification config: $HOME/.config/ubelix-agent/notify.conf"
@@ -272,6 +318,14 @@ if [ "$WITH_NOTIFY" = 1 ]; then
     link "$REPO/skills/ubelix-notify" "$HOME/.claude/skills/ubelix-notify"
 else
     say "notification layer not installed (pass --notify if you want it)"
+fi
+
+echo
+echo "agent permissions"
+if [ "$WITH_PERMS" = 1 ]; then
+    claude_allow
+else
+    say "skipped (--no-permissions): Claude Code will ask before every agent-scancel.sh"
 fi
 
 echo

@@ -36,7 +36,11 @@ Check `SLURM_JOB_END_TIME` before starting anything long inside one.
 7. **Keep bulk data out of `$HOME`.** It has a ~1M **file count** quota that breaks long
    before the 1 TB size quota. Conda envs, pip caches, `node_modules`, datasets and
    checkpoints go in a workspace (`/storage/research/<project>`) or scratch
-   (`/scratch/network/users/$USER`).
+   (`/scratch/network/users/$USER`). `apptainer build` is the trap that is easiest to miss:
+   `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` default to `$HOME` and a build unpacks tens
+   of thousands of files into them, so it dies mid-build on the inode quota. Redirect both,
+   or just use `skills/ubelix/templates/build-container.sh`, which does it and submits the
+   build as a job.
 8. **Never submit a job from `/tmp`.** `/tmp`, `/var/tmp` and `/scratch/local` are
    node-local — the compute node running your job sees a *different* directory. The job
    then reports `COMPLETED` with no output at all. Job scripts, log paths and inputs must
@@ -59,6 +63,13 @@ Check `SLURM_JOB_END_TIME` before starting anything long inside one.
     script. Their shortcuts and preferences are in
     `~/.config/ubelix-agent/preferences.md`; when they state a durable preference about
     working here, append it there rather than only remembering it for the session.
+13. **Tag every job you submit, and cancel only tagged jobs.** Submit with
+    `sbatch --comment=ubelix-agent ...`. For `ubelix-notify.sh submit`, which passes only
+    the script to `sbatch`, tag the job right after with
+    `scontrol update jobid=<id> comment=ubelix-agent`. To cancel, use
+    `agent-scancel.sh <id>`, never plain `scancel`. It refuses any job without the tag, so
+    the user's own jobs are safe, including the OnDemand or tunnel job your session may be
+    running inside.
 
 ## Commands
 
@@ -68,6 +79,9 @@ ubelix-facts.sh --json       # same, machine-readable
 sbatch-preflight.sh job.sh   # validate a job script; exit 1 means do not submit
 ubelix-cleanup.sh            # what is eating the $HOME quota, and how to move it off
 ubelix-shortcuts.sh --hpc    # the user's shell aliases/functions and their expansions
+ubelix-notify.sh submit j.sh # sbatch it and get told when it starts, ends or dies
+ubelix-notify.sh watch <id>  # same, for a job already in the queue
+agent-scancel.sh <id>        # cancel a job, only if you submitted it (rule 13)
 sqos                         # UBELIX helper: your QoS time and per-GPU-type caps
 squeue --me                  # your queue
 sacct -j <id> --format=JobID,State,Elapsed,MaxRSS,ReqTRES

@@ -38,7 +38,7 @@ ME="${USER:-$(id -un)}"
 
 # Partitions the user can realistically use: the general ones, plus any investor
 # partition whose QoS they actually hold.
-general_partitions() { printf '%s\n' epyc2 bdw gpu gpu-invest cpu-invest teaching; }
+general_partitions() { printf '%s\n' epyc2 gpu gpu-invest cpu-invest teaching; }
 
 my_partitions() {
     local p qos
@@ -119,11 +119,13 @@ section "QOS LIMITS  (per-user caps; DenyOnLimit means over-limit submits are RE
 printf '%-22s %-12s %s\n' 'QOS' 'MAX WALL' 'PER-USER CAPS'
 for q in $(user_qos); do
     wall=$(qos_field "$q" 2); [ -n "$wall" ] || wall='(partition)'
+    qos_has_flag "$q" PartitionTimeLimit && wall="$wall*"
     caps=$(qos_field "$q" 3 | tr ',' ' ' | sed 's|gres/gpu:||g; s|gres/gpu=|gpu-total=|')
     [ -n "$caps" ] || caps='(none)'
     printf '%-22s %-12s %s\n' "$q" "$wall" "$caps"
 done
 note 'A cap of 0 means that GPU type is unavailable to you under that QoS.'
+note '* = PartitionTimeLimit: this MAX WALL may exceed the partition MAX TIME.'
 
 section "QOS RESOURCE x TIME BUDGETS  (MaxTRESRunMinsPU)"
 printf '%-22s %s\n' 'QOS' 'BUDGET'
@@ -150,7 +152,8 @@ for p in $(my_partitions); do
         "$p" "$(part_field "$p" MaxTime)" "$dm" "$(part_field "$p" AllowQos)"
 done
 [ "$MODE" = brief ] && note 'Investor partitions hidden; use --full to list them.'
-note 'Effective wall time = min(partition MAX TIME, QoS MAX WALL). The smaller one wins.'
+note 'Effective wall time = min(partition MAX TIME, QoS MAX WALL), unless the QoS has the'
+note 'PartitionTimeLimit flag (marked * above): then only the QoS MAX WALL applies.'
 note 'DEFMEM/CPU is what you silently get when --mem is omitted.'
 
 # --------------------------------------------------------------------- gpus
@@ -169,7 +172,7 @@ note 'Request as --gres=gpu:<type>:<n>. The type string must match exactly.'
 
 section "FREE RIGHT NOW"
 printf '%-14s %s\n' 'PARTITION' 'IDLE / MIX / ALLOC / DOWN nodes'
-for p in epyc2 bdw gpu gpu-invest; do
+for p in epyc2 cpu-invest gpu gpu-invest; do
     partition_exists "$p" || continue
     counts=$(sinfo -h -p "$p" -o '%t %D' 2>/dev/null | awk '
         { st = $1; sub(/[*~#$@+-]$/, "", st); n[st] += $2 }
@@ -180,8 +183,6 @@ if [ "$MODE" = full ]; then
     printf '\npending jobs of mine: %s\n' "$(squeue --me -h -t PD 2>/dev/null | wc -l)"
     printf 'running jobs of mine: %s\n' "$(squeue --me -h -t R  2>/dev/null | wc -l)"
 fi
-
-# -------------------------------------------------------------------- storage
 
 # --------------------------------------------------------------- my toolchain
 
@@ -225,5 +226,6 @@ section "NEXT"
 cat <<'EOF'
   Start from a template, then validate before submitting:
       sbatch-preflight.sh myjob.sh   # catches partition/QoS/GRES/time errors
-      sbatch myjob.sh                # success = the line "Submitted batch job <N>"
+      sbatch --comment=ubelix-agent myjob.sh   # success = "Submitted batch job <N>"
+      agent-scancel.sh <N>                     # cancel it (tagged jobs only)
 EOF

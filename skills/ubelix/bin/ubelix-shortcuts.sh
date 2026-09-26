@@ -72,7 +72,12 @@ for f in "${FILES[@]}"; do
                 sub(/#.*$/, "", l)                    # drop comments
                 if (depth == 0) sub(/\}[[:space:]]*$/, "", l)
                 l = clean(l)
-                if (l != "") fbody = (fbody == "" ? l : fbody "; " l)
+                # A line ending in a keyword that opens a block must not get a ";" after
+                # it: "then; x" is a syntax error, and the table is meant to be pasteable.
+                if (l == "") continue
+                if (fbody == "") fbody = l
+                else if (fbody ~ /(^|[ ;])(then|do|else|in)$/ || fbody ~ /[{|&]$/) fbody = fbody " " l
+                else fbody = fbody "; " l
             }
             emit(fname, fbody)
             next

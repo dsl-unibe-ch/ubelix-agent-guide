@@ -40,7 +40,6 @@ submitting.
 **Partition** — decides which hardware.
 
 - `epyc2` (cluster default) — general CPU work.
-- `bdw` — older, smaller Intel CPU nodes. Often free when `epyc2` is busy.
 - `gpu` — GPU nodes, billed or free-tier.
 - `gpu-invest` — the same physical GPU nodes, reached through *idle investor capacity*.
   Free, but **preemptable**.
@@ -115,8 +114,12 @@ mistake.
 ## 5. Submit and monitor
 
 ```bash
-sbatch myjob.sh
+sbatch --comment=ubelix-agent myjob.sh
 ```
+
+The `--comment` tag marks the job as yours, the agent's. `agent-scancel.sh` will cancel
+only tagged jobs, so the user's own jobs, including the OnDemand or tunnel session you may
+be running in, can never be cancelled by mistake.
 
 **`sbatch` writes a cost banner to stderr even on success.** A successful submit looks like:
 
@@ -136,8 +139,13 @@ squeue --me --start                                          # estimated start t
 scontrol show job <id>                                       # why is it pending?
 sacct -j <id> --format=JobID,State,Elapsed,MaxRSS,ReqTRES    # after the fact
 seff <id>                                                    # did the request match reality?
-scancel <id>
+agent-scancel.sh <id>                                        # cancel, tagged jobs only
 ```
+
+Do not use plain `scancel`. It cannot tell your jobs from the user's, and agent permission
+systems block it for that reason (`install.sh` allows `agent-scancel.sh` in Claude Code).
+If a job you submitted is untagged, for example one sent through `ubelix-notify.sh submit`,
+tag it first with `scontrol update jobid=<id> comment=ubelix-agent`, then cancel it.
 
 A job sitting in `PENDING` with reason `Priority` or `Resources` is normal — the GPU
 partitions are routinely fully allocated and waits of hours are ordinary. Check
@@ -193,9 +201,9 @@ defaults in this skill.
 
 Their aliases and functions are **interactive-only**. A batch job gets a non-login,
 non-interactive shell that never sources `.bashrc`, so an alias in a job script is simply
-absent. Use the shortcut when talking to them; write the expansion into the script. Their
-`conda_init` is the canonical case — in a job it has to be spelled out as `module load
-Anaconda3` followed by `eval "$(conda shell.bash hook)"`.
+absent. Use the shortcut when talking to them; write the expansion into the script. A
+conda-activation shortcut is the usual case: in a job it has to be spelled out, for
+example as `module load Anaconda3` followed by `eval "$(conda shell.bash hook)"`.
 
 When they state a durable preference, append it to that file. `ubelix-shortcuts.sh --hpc`
 regenerates the shortcut table from their shell config.

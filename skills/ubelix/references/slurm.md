@@ -74,7 +74,8 @@ is killed there with `DUE TO TIME LIMIT`.
 
 The GPU partitions define `DefMemPerCPU`, so leaving memory unset does not mean "as much as
 the node has" — it means roughly 2 GB per CPU. This produces jobs that die in the dataloader
-with no useful message. The CPU partitions have no such default.
+with no useful message. `epyc2` has no such default, but the investor CPU partitions do;
+`ubelix-facts.sh` prints `DEFMEM/CPU` for each.
 
 After a job, `seff <id>` and `sacct -j <id> --format=MaxRSS,ReqMem` tell you whether the
 request matched what was used. Use them to size the next submission rather than guessing
@@ -87,8 +88,7 @@ upward.
 ```
 
 The type string must match the cluster exactly — `ubelix-facts.sh` lists the current set.
-Omitting the type gets you whichever kind is free, which makes runs irreproducible and
-makes VRAM assumptions unsafe.
+Omitting the type is rejected at submit time: `You must specify a GPU type`.
 
 Three separate ceilings apply, and they are checked independently:
 
@@ -140,8 +140,13 @@ scontrol show job <id>                                   # everything about one 
 sacct -j <id> --format=JobID,JobName,State,Elapsed,MaxRSS,ReqTRES,ExitCode
 sacct -u $USER -S today --format=JobID,State,Elapsed     # today's history
 seff <id>                                                # efficiency after completion
-scancel <id>  /  scancel -u $USER  /  scancel --name=<job-name>
+agent-scancel.sh <id>                                    # cancel a job you submitted
 ```
+
+Agents cancel only through `agent-scancel.sh`, and only jobs they tagged with
+`--comment=ubelix-agent` (AGENTS.md, rule 13). Never `scancel -u $USER` or
+`scancel --name=...`: those also kill the user's own jobs, including the OnDemand or
+tunnel session the agent may be running in.
 
 Pending with reason `Priority` or `Resources` is normal, not a fault. The GPU partitions
 are often fully allocated and multi-hour waits are routine. Check `squeue --me --start`,

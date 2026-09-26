@@ -30,11 +30,18 @@ cd ~/ubelix-agent-guide
 ./install.sh              # add --dsl if you are in the Data Science Lab
 ```
 
-That symlinks the four commands into `~/.local/bin`, installs the `ubelix` skill into
+That symlinks the commands into `~/.local/bin`, installs the `ubelix` skill into
 `~/.claude/skills/` — read by both Claude Code and GitHub Copilot — and adds a marked
 block to `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`. Existing
 files are backed up, edits are confined to the marked block, and `./install.sh --uninstall`
 removes exactly what was added. `--dry-run` shows you first.
+
+It also adds one Claude Code permission, `Bash(agent-scancel.sh *)`, to
+`~/.claude/settings.json`. It is merged with `jq`, the file is backed up first, and
+`--no-permissions` skips it. Claude Code blocks plain `scancel` because it cannot tell the
+agent's jobs from yours. `agent-scancel.sh` cancels only jobs tagged
+`--comment=ubelix-agent`, which the rules tell agents to put on every job they submit, so
+the agent can clean up after itself without ever touching your own jobs.
 
 For a single repository instead:
 

@@ -157,7 +157,7 @@ EOF
     if [ -x "$HERE/sbatch-preflight.sh" ]; then
         "$HERE/sbatch-preflight.sh" "$JOB" || { echo "preflight failed; not submitting." >&2; exit 1; }
     fi
-    sbatch "$JOB"
+    sbatch --comment=ubelix-agent "$JOB"
     echo
     echo "Results land in $HOME/ubelix-inode-census-<jobid>.txt"
     echo "Check with: squeue --me"

@@ -74,6 +74,33 @@ for p in $(grep -oE '\[[^]]+\]\(([a-z]+/)?[a-z0-9._-]+\)' "$S/SKILL.md" | sed 's
 done
 is "skill relative links resolve" "0" "$missing"
 
+echo "== global install: the agent-scancel allow rule is merged, once, and removed again =="
+H="$ROOT/home"
+mkdir -p "$H/.claude"
+printf '{"model":"opus","permissions":{"allow":["Bash(git status)"]}}\n' > "$H/.claude/settings.json"
+HOME="$H" "$REPO/install.sh" --no-seed --no-notify >/dev/null 2>&1
+HOME="$H" "$REPO/install.sh" --no-seed --no-notify >/dev/null 2>&1   # twice: no duplicate
+SJ="$H/.claude/settings.json"
+is "settings still parse"        "0" "$(jq -e . "$SJ" >/dev/null 2>&1; echo $?)"
+is "rule added exactly once"     "1" "$(jq '[.permissions.allow[] | select(. == "Bash(agent-scancel.sh *)")] | length' "$SJ")"
+is "existing rule kept"          "1" "$(jq '[.permissions.allow[] | select(. == "Bash(git status)")] | length' "$SJ")"
+is "other keys kept"             "opus" "$(jq -r .model "$SJ")"
+is "command linked"              "1" "$([ -L "$H/.local/bin/agent-scancel.sh" ] && echo 1 || echo 0)"
+HOME="$H" "$REPO/install.sh" --uninstall >/dev/null 2>&1
+is "uninstall removes the rule"  "0" "$(jq '[.permissions.allow[]? | select(. == "Bash(agent-scancel.sh *)")] | length' "$SJ")"
+is "uninstall keeps user's rule" "1" "$(jq '[.permissions.allow[]? | select(. == "Bash(git status)")] | length' "$SJ")"
+
+echo "== an unparsable settings.json is left alone =="
+H2="$ROOT/home2"; mkdir -p "$H2/.claude"
+printf '{ not json\n' > "$H2/.claude/settings.json"
+HOME="$H2" "$REPO/install.sh" --no-seed --no-notify >/dev/null 2>&1
+is "broken file untouched" "{ not json" "$(cat "$H2/.claude/settings.json")"
+
+echo "== no settings.json yet: one is created =="
+H3="$ROOT/home3"; mkdir -p "$H3"
+HOME="$H3" "$REPO/install.sh" --no-seed --no-notify >/dev/null 2>&1
+is "created with the rule" "Bash(agent-scancel.sh *)" "$(jq -r '.permissions.allow[0]' "$H3/.claude/settings.json" 2>/dev/null)"
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     printf '%d passed, 0 failed.\n' "$PASS"; exit 0

@@ -64,6 +64,7 @@ parse_directives() {
             if (k == "J") return "job-name";   if (k == "a") return "array"
             if (k == "q") return "qos";        if (k == "G") return "gpus"
             if (k == "w") return "nodelist";   if (k == "d") return "dependency"
+            if (k == "D") return "chdir"
             return k
         }
         /^[[:space:]]*#SBATCH([[:space:]]|$)/ {
@@ -298,7 +299,7 @@ fi
 
 # --------------------------------------------------------------------- 6. mem
 
-MEM=$(g mem); MPC=$(g mem-per-cpu)
+MEM=$(g mem); MPC=$(g mem-per-cpu); MPG=$(g mem-per-gpu)
 
 # Validate before any arithmetic. "80GB" silently read as 80M would make the cap check
 # below disagree with Slurm in the dangerous direction.
@@ -317,6 +318,9 @@ done
 
 if [ -n "$MEM" ] && [ -n "$MPC" ]; then
     fail "both --mem and --mem-per-cpu set" "Slurm rejects this combination"
+elif [ -n "$MPG" ] && [ -z "$MEM" ] && [ -z "$MPC" ]; then
+    # Accepted by Slurm; the total depends on the GPU count, so the caps below skip it.
+    ok "memory requested ($MPG/gpu)"
 elif [ -z "$MEM" ] && [ -z "$MPC" ] && [ -n "$PART" ]; then
     dm=$(part_field "$PART" DefMemPerCPU)
     if [ -n "$dm" ]; then
@@ -604,7 +608,7 @@ fi
 
 # ------------------------------------------------------------------- 9. body
 
-if grep -qE '^[[:space:]]*srun\b[^|]*--gres' "$SCRIPT"; then
+if grep -E '^[[:space:]]*srun\b[^|]*--gres' "$SCRIPT" | grep -qvE -- '--gres[= ]none\b'; then
     fail "an inner 'srun --gres=...' re-requests GPUs the allocation already holds" \
          "drop --gres from srun (or use --gres=none); this raises 'Invalid generic resource (gres) specification'"
 else
@@ -633,7 +637,7 @@ fi
 
 MAILTYPE=$(g mail-type); MAILUSER=$(g mail-user)
 HOOKED=0
-grep -qE '^[[:space:]]*(source|\.)[[:space:]]+.*notify-hook\.sh' "$SCRIPT" && HOOKED=1
+grep -qE '(^|[;&|[:space:]])(source|\.)[[:space:]]+[^#]*notify-hook\.sh' "$SCRIPT" && HOOKED=1
 
 if [ -n "$MAILTYPE" ] && [ -z "$MAILUSER" ]; then
     # Slurm falls back to <user>@<MailDomain>, and MailDomain is unset on this cluster,

@@ -93,8 +93,9 @@ python -c 'import torch; print(torch.__version__, torch.cuda.is_available(), tor
 ## Compiling
 
 Load a toolchain (`foss` for GCC+OpenMPI+OpenBLAS, `intel` for the Intel stack) and build
-against it. Build on the same architecture you will run on: the `epyc2` nodes are AMD, the
-`bdw` nodes Intel, and `-march=native` binaries do not transfer between them.
+against it. Build on the same architecture you will run on: node generations differ
+(`lscpu` inside a job shows which you got), and `-march=native` binaries do not transfer
+between them. Build inside a job on the partition you will run on.
 
 ## Batch jobs get a non-login shell
 

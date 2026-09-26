@@ -107,6 +107,53 @@ n=$(bash -c 'set -uo pipefail; seq 1 100000 | sort -rn | sed -n "1,120p" | wc -l
 is "exit status"           "0"      "$?"
 is "line count"            "120"    "$(printf '%s' "$n" | tr -d ' ')"
 
+echo "== agent-scancel.sh refuses before it reaches scancel =="
+AS="$REPO/bin/agent-scancel.sh"
+"$AS" >/dev/null 2>&1;                 is "no args is usage"        "2" "$?"
+"$AS" '12x' >/dev/null 2>&1;           is "non-numeric refused"     "1" "$?"
+"$AS" '--user=x' >/dev/null 2>&1;      is "flag smuggling refused"  "1" "$?"
+"$AS" '123_4' >/dev/null 2>&1;         is "array task refused"      "1" "$?"
+# A fake squeue/scancel pair: the real ones must never be reached from a unit test.
+FAKE=$(mktemp -d "$HOME/.agent-scancel-test.XXXXXX")
+cat > "$FAKE/squeue" <<'SQ'
+#!/usr/bin/env bash
+case "$*" in
+  *" 101 "*) echo "$USER|ubelix-agent|mine|PENDING" ;;
+  *" 102 "*) echo "$USER|(null)|tunnel|RUNNING" ;;
+  *" 103 "*) echo "someone|ubelix-agent|theirs|PENDING" ;;
+esac
+SQ
+printf '#!/usr/bin/env bash\necho "$1" >> "%s/cancelled"\n' "$FAKE" > "$FAKE/scancel"
+chmod +x "$FAKE/squeue" "$FAKE/scancel"
+PATH="$FAKE:$PATH" "$AS" 101 >/dev/null 2>&1;  is "tagged own job cancelled"  "0" "$?"
+PATH="$FAKE:$PATH" "$AS" 102 >/dev/null 2>&1;  is "untagged own job refused"  "1" "$?"
+PATH="$FAKE:$PATH" "$AS" 103 >/dev/null 2>&1;  is "other user's job refused"  "1" "$?"
+PATH="$FAKE:$PATH" "$AS" 104 >/dev/null 2>&1;  is "unknown job skipped"       "1" "$?"
+is "only 101 reached scancel" "101" "$(cat "$FAKE/cancelled" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+rm -rf "$FAKE"
+
+echo "== preflight: directive forms that used to be misread =="
+if command -v sinfo >/dev/null 2>&1; then
+    PF=$(mktemp -d "$HOME/.preflight-test.XXXXXX")
+    hdr='#!/bin/bash
+#SBATCH --time=00:05:00
+#SBATCH --nodes=1'
+    pf() { printf '%s\n%s\n' "$hdr" "$1" > "$PF/j.sh"; (cd "$PF" && "$REPO/bin/sbatch-preflight.sh" j.sh 2>&1); }
+    is "srun --gres=none is not the inner-srun mistake" "0" \
+       "$(pf $'#SBATCH --mem=1G\nsrun --gres=none hostname' | grep -c "inner 'srun")"
+    is "srun --gres=gpu:x:1 still is"                  "1" \
+       "$(pf $'#SBATCH --mem=1G\nsrun --gres=gpu:h100:1 hostname' | grep -c "inner 'srun")"
+    is "-D is --chdir (node-local caught)"             "1" \
+       "$(pf $'#SBATCH --mem=1G\n#SBATCH -D /tmp\nhostname' | grep -c 'chdir.*node-local')"
+    is "--mem-per-gpu counts as a memory request"      "0" \
+       "$(pf $'#SBATCH --mem-per-gpu=8G\nhostname' | grep -c 'no --mem')"
+    is "conditional hook source is recognised"         "1" \
+       "$(VERBOSE=1 pf $'#SBATCH --mem=1G\n[[ -r ~/h ]] && source ~/.local/bin/notify-hook.sh\nhostname' | grep -c 'notify-hook.sh sourced')"
+    rm -rf "$PF"
+else
+    echo "  (skipped: no Slurm client)"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     printf '%s%d passed, 0 failed.%s\n' "${C_GRN:-}" "$PASS" "${C_OFF:-}"

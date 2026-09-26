@@ -371,6 +371,20 @@ guard, anything from `conda init`, and Lmod itself may be missing. Make job scri
 self-contained: `#!/bin/bash`, `module purge`, explicit `module load`, explicit paths to
 interpreters.
 
+### The agent's `scancel` is blocked, or `agent-scancel.sh` says `REFUSE`
+
+Claude Code's auto mode blocks plain `scancel`, because the command cannot tell a job the
+agent submitted from the user's own, and one of the user's own jobs is often the OnDemand
+or tunnel session the agent itself runs in. Use `agent-scancel.sh <id>`. `install.sh`
+allows it in `~/.claude/settings.json`; if Claude Code still asks each time, the session
+started before the install, so restart it.
+
+`REFUSE ... not tagged ubelix-agent` means the job has no `--comment=ubelix-agent`, most
+often because it went through `ubelix-notify.sh submit` or was submitted before the rule
+existed. If the agent did submit it, tag it with
+`scontrol update jobid=<id> comment=ubelix-agent` and cancel again. If the user
+submitted it, the refusal is correct: ask the user to cancel it themselves.
+
 ## Notifications
 
 ### The job died and no notification arrived
