@@ -56,6 +56,14 @@ apptainer exec --nv --bind /storage:/storage "$SIF" \
 
 Do not wrap this in `srun --gres=...`; the allocation already holds the GPU.
 
+**Environment variables.** Apptainer passes your host environment in, but a variable set
+with `ENV` in the image's definition wins over a host `export`. For example the
+`ollama/ollama` image sets `OLLAMA_HOST=0.0.0.0:11434`, and `export OLLAMA_HOST=127.0.0.1:...`
+does not change it, so the server stays exposed on every interface. Override with
+`apptainer exec --env OLLAMA_HOST=127.0.0.1:<port> ...`. If an image ignores a setting you
+exported, read its `%environment` (`apptainer inspect --deffile image.sif`) before debugging
+the program.
+
 ## Cache and temp directories
 
 Apptainer's defaults live in `$HOME` and will eat your file quota, and its temp directory

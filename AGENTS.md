@@ -44,7 +44,9 @@ Check `SLURM_JOB_END_TIME` before starting anything long inside one.
 8. **Never submit a job from `/tmp`.** `/tmp`, `/var/tmp` and `/scratch/local` are
    node-local — the compute node running your job sees a *different* directory. The job
    then reports `COMPLETED` with no output at all. Job scripts, log paths and inputs must
-   be under `/storage/...` or `/scratch/network/users/$USER`.
+   be under `/storage/...` or `/scratch/network/users/$USER`. Claude Code's own scratchpad
+   directory is under `/tmp` too: fine for throwaway files, not for job scripts, logs or
+   anything a job reads. Write those into the project or scratch.
 9. **Long work goes through Slurm.** Do not start a multi-hour foreground process and then
    poll it. Submit it, record the job id, and check with `squeue --me` / `sacct -j <id>`.
 10. **Never guess a module name.** They are EasyBuild-style with a toolchain suffix

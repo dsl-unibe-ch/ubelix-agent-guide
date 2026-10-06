@@ -52,10 +52,32 @@ sqos                    # your caps, per QoS, per GPU type
 ubelix-facts.sh         # same thing plus the partition/QoS pairing
 ```
 
-The relevant QoS carry the `DenyOnLimit` flag, which is why this is an immediate rejection
-rather than a job that queues until it fits. Fix by lowering the GPU count, choosing a
-different GPU type, or switching to a QoS with a higher cap for that type — but check that
-the new QoS is allowed on your partition.
+The relevant QoS carry the `DenyOnLimit` flag, which is why a request that is too big *by
+itself* is an immediate rejection rather than a job that queues until it fits. Fix by
+lowering the GPU count, choosing a different GPU type, or switching to a QoS with a higher
+cap for that type — but check that the new QoS is allowed on your partition.
+
+The same cap also counts your **running** jobs. If the request fits alone but other jobs or
+an OnDemand session hold the GPUs, it is accepted and shows `PENDING` with reason
+`QOSMaxGRESPerUser`. Wait for one to finish, or cancel one; do not resubmit.
+
+### `You must request --nodes with --mem!`
+**[preflight]**
+
+`--mem` without `--nodes` is rejected on this cluster. Add `#SBATCH --nodes=1`.
+
+### `You must request a GPU type to run in the gpu partition` / `Must request GPU resources with qos job_gpu_preemptable`
+**[preflight]**
+
+A GPU partition needs an explicit GPU request with its type, e.g. `--gres=gpu:rtx4090:1`
+(`ubelix-facts.sh` lists the types). The second message is the same rule on `gpu-invest`
+with `job_gpu_preemptable`; a CPU-only job on those partitions is refused.
+
+### `PENDING (ReqNodeNotAvail, UnavailableNodes:gnodeNN)`
+
+Not an error. That node is drained or reserved and is skipped; the job can still start on
+another node. `squeue --me --start` gives the real estimate, and on `gpu-invest` it can be
+many hours or days. Do not cancel and resubmit, which only loses queue position.
 
 ### `Invalid qos specification`, or the QoS is refused on that partition
 **[preflight]**
@@ -67,6 +89,10 @@ account has a fixed QoS list; you need something in both.
 scontrol show partition gpu-invest | tr ' ' '\n' | grep AllowQos
 sacctmgr -nP show assoc user=$USER format=Account,QOS
 ```
+
+A comma-separated `--partition=epyc2,gpu` with a single `--qos` fails the same way: the QoS
+is tried on every listed partition, and no GPU QoS is valid on a CPU partition. Submit to
+one partition per QoS.
 
 `gpu` and `gpu-invest` are the same physical machines but do **not** accept each other's
 QoS: `gpu` takes `job_gpu`/`job_gratis`, `gpu-invest` takes `job_gpu_preemptable` and the

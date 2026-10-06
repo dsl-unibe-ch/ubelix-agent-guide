@@ -72,3 +72,18 @@ holds unpublished material, check its permissions with `getfacl` first — `othe
 research storage means every UBELIX user can read it.
 
 Deployment itself goes through UBELIX IT support.
+
+### Who can see an app
+
+Visibility is not set in the app files: typical apps' `manifest.yml`, `form.yml` and
+`submit.yml.erb` name no group, and the deployed directories are world-readable. Access is
+granted on the UBELIX/OnDemand side through a per-app group (for example `<group>-ood-<app>`), which IT
+creates and which the project owner maintains. To avoid managing people by hand, IT can
+make a larger group (for example the project's `rs_<project>` storage group) a member of it.
+
+Whether that nesting reaches a user is **not visible from the cluster**: `getent group
+<group>` prints only direct members, and `id <user>` showed none of the nested ones when
+checked. The reliable test is a login as a user who is only in the nested group. If they do
+not see the app, ask IT whether OnDemand resolves nested groups, or add the people directly.
+`id <user>` is a quick check that an account exists (a stale group entry can list a user
+that `id` reports as "no such user").

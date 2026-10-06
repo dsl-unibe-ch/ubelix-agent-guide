@@ -88,7 +88,9 @@ upward.
 ```
 
 The type string must match the cluster exactly — `ubelix-facts.sh` lists the current set.
-Omitting the type is rejected at submit time: `You must specify a GPU type`.
+Omitting the type is rejected at submit time. On `gpu` the message is
+`You must request a GPU type to run in the gpu partition`; on `gpu-invest` with
+`job_gpu_preemptable` it is `Must request GPU resources with qos job_gpu_preemptable`.
 
 Three separate ceilings apply, and they are checked independently:
 
@@ -96,8 +98,27 @@ Three separate ceilings apply, and they are checked independently:
 2. Your per-user cap for that type under that QoS (`sqos`). A cap of `0` means unavailable.
 3. Your total-GPU cap under that QoS.
 
-Exceeding (2) or (3) is an immediate rejection — those QoS carry `DenyOnLimit` — reported
-as `QOSMaxGRESPerUser`.
+A single request that exceeds (2) or (3) on its own is an immediate rejection — those QoS
+carry `DenyOnLimit` — reported as `QOSMaxGRESPerUser`.
+
+The same cap is also **summed over your running jobs**. A request that fits alone, submitted
+while other jobs (or your OnDemand session) hold the GPUs, is accepted and then sits
+`PENDING` with reason `QOSMaxGRESPerUser` until one of them ends. That is not a fault and
+resubmitting does not help; check `squeue --me` for what is holding the cap.
+
+Resources are also capped **per GPU** on the H100 nodes (92160 MB RAM and 16 CPUs each), so
+4 GPUs allow at most `--mem=360G` and 64 CPUs. More is rejected at submit time with
+`Requested resources exceed available resources per h100 GPU`.
+
+**Multi-GPU on H100.** These are H100 NVL cards without NVLink (`nvidia-smi topo -m` shows
+`NODE` for every pair). NCCL's direct peer-to-peer deadlocks there: every rank sits at 100 %
+GPU utilisation inside the first collective, memory stays flat, nothing is logged. Set
+`NCCL_P2P_DISABLE=1`. A plain `torch.distributed` smoke test can still pass, so passing it
+does not rule this out.
+
+To debug a hung job without queueing again, run steps inside the allocation you already
+hold: `srun --jobid=<id> --overlap nvidia-smi`, and `py-spy dump --pid <pid>` for the stack
+of each rank. Flat GPU memory means a stall; climbing memory means a slow load.
 
 Inside the job, do **not** re-request the GPUs with `srun --gres=...`. The allocation
 already holds them and the step will fail with `Invalid generic resource (gres)
@@ -149,8 +170,18 @@ Agents cancel only through `agent-scancel.sh`, and only jobs they tagged with
 tunnel session the agent may be running in.
 
 Pending with reason `Priority` or `Resources` is normal, not a fault. The GPU partitions
-are often fully allocated and multi-hour waits are routine. Check `squeue --me --start`,
-report the estimate, and stop — do not poll in a loop.
+are often fully allocated and multi-hour waits are routine; on `gpu-invest` an estimate of
+a day or more has been seen for a 10-minute test. Check `squeue --me --start`, report the
+estimate, and stop — do not poll in a loop.
+
+`(ReqNodeNotAvail, UnavailableNodes:gnodeNN)` means a node is drained or reserved and is
+being skipped; your job is still schedulable elsewhere. Read the estimate from
+`squeue --start`, not the reason.
+
+To estimate a start time without submitting, use `sbatch --test-only <same flags>`. It
+validates the request against live limits and prints the node and time it would start.
+Pass a single partition: with `--partition=epyc2,gpu` and one `--qos`, Slurm tries that QoS
+on both and fails with `Invalid qos specification`.
 
 ## Interactive work
 
