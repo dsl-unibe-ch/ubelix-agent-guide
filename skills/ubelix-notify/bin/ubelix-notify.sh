@@ -12,7 +12,7 @@
 #   ubelix-notify.sh warn <signal>            announce a non-terminal warning signal
 #   ubelix-notify.sh hook-path                print the path of the sourceable hook
 #
-# Options: --dry-run  print the message instead of sending it
+# Options: --dry-run  print the message / sbatch command instead of sending or submitting it
 #          --quiet    no stdout on success
 #
 # A Slurm job that is SIGKILLed — OOM, scancel, preemption, node failure — cannot run
@@ -957,6 +957,10 @@ arm_reaper() {
         --error="$STATE_DIR/reaper-$jobid.err"
         --wrap="'$SELF' reap $jobid"
     )
+    if [ "$DRY" = 1 ]; then
+        say "  [dry-run] would submit: sbatch ${sbargs[*]}"
+        return 0
+    fi
     rid=$(sbatch "${sbargs[@]}" 2>"$STATE_DIR/reaper-submit.err")
     if [ -n "$rid" ]; then
         # sbatch writes its cost banner to stderr even on success, so the capture file is
@@ -1008,6 +1012,12 @@ cmd_submit() {
        && ! grep -qiE '^[[:space:]]*#SBATCH[[:space:]].*--mail-' "$script"; then
         extra+=( --mail-user="$(c mail_to)" --mail-type="$(c mail_type)" )
         note "adding Slurm mail backstop: --mail-type=$(c mail_type) --mail-user=$(c mail_to)"
+    fi
+
+    if [ "$DRY" = 1 ]; then
+        say "[dry-run] would submit: sbatch --parsable ${extra[*]-} $*"
+        arm_reaper "<jobid>"
+        return 0
     fi
 
     local jid
