@@ -25,7 +25,7 @@ actually lives, so it loses little.
 ## Install
 
 ```bash
-git clone https://github.com/BoiMat/ubelix-agent-guide.git ~/ubelix-agent-guide
+git clone https://github.com/dsl-unibe-ch/ubelix-agent-guide.git ~/ubelix-agent-guide
 cd ~/ubelix-agent-guide
 ./install.sh
 ```
@@ -82,7 +82,7 @@ you a job script before submitting, and `ubelix-cleanup.sh` never deletes.
 ### For a colleague, from scratch
 
 ```bash
-git clone https://github.com/BoiMat/ubelix-agent-guide.git ~/ubelix-agent-guide
+git clone https://github.com/dsl-unibe-ch/ubelix-agent-guide.git ~/ubelix-agent-guide
 cd ~/ubelix-agent-guide && ./install.sh
 ```
 
