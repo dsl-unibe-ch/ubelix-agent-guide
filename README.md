@@ -82,7 +82,7 @@ you a job script before submitting, and `ubelix-cleanup.sh` never deletes.
 ### For a colleague, from scratch
 
 ```bash
-git clone <this repo> ~/ubelix-agent-guide
+git clone https://github.com/BoiMat/ubelix-agent-guide.git ~/ubelix-agent-guide
 cd ~/ubelix-agent-guide && ./install.sh
 ```
 
@@ -169,6 +169,17 @@ It installs on its own, without the rest of this guide:
 ```bash
 skills/ubelix-notify/install.sh
 ```
+
+## Group add-ons
+
+Conventions that apply to one group only (shared storage layout, group permissions, how
+its OnDemand apps are deployed) belong in a separate skill layered on top of `ubelix`, not
+in this repository. Such a skill installs next to this one in `~/.claude/skills/` and can
+assume everything here is already present.
+
+Members of the Data Science Lab: install
+[`dsl-unibe-ch/ubelix-agent-dsl`](https://github.com/dsl-unibe-ch/ubelix-agent-dsl) (private
+to the lab) after this guide.
 
 ## Personalisation
 
