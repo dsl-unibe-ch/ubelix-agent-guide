@@ -273,3 +273,7 @@ right change is a check in `sbatch-preflight.sh` that reads the cap instead.
 Official documentation: <https://hpc-unibe-ch.github.io/> —
 authoritative for policy, and always outranked by the live cluster for current limits.
 `skills/ubelix/references/upstream.md` maps each topic to its page.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
