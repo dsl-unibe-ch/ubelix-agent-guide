@@ -2,7 +2,6 @@
 # install.sh — wire this guide into your coding agents.
 #
 #   ./install.sh                     global install for the current user (default)
-#   ./install.sh --dsl               ...and the DSL-specific layer
 #   ./install.sh --no-notify         skip the job-notification layer (installed by default)
 #   ./install.sh --no-permissions    do not add the agent-scancel.sh allow rule to Claude Code
 #   ./install.sh --project <path>    drop agent files into one project
@@ -11,7 +10,7 @@
 #
 # Global install:
 #   ~/.local/bin/*.sh            symlinks to the commands
-#   ~/.claude/skills/ubelix[-dsl,-notify]  symlink — discovered by Claude Code AND Copilot
+#   ~/.claude/skills/ubelix[-notify]  symlink — discovered by Claude Code AND Copilot
 #   ~/.claude/CLAUDE.md          marked block importing AGENTS.md and your preferences
 #   ~/.codex/AGENTS.md           marked block with both inlined (Codex has no skill lookup)
 #   ~/.claude/settings.json      one allow rule, Bash(agent-scancel.sh *), merged with jq
@@ -40,7 +39,7 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 
 PREFS="$HOME/.config/ubelix-agent/preferences.md"
 
-MODE=global; PROJECT=""; WITH_DSL=0; WITH_NOTIFY=1; DRY=0; SEED=1; WITH_PERMS=1
+MODE=global; PROJECT=""; WITH_NOTIFY=1; DRY=0; SEED=1; WITH_PERMS=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-seed)   SEED=0 ;;
@@ -48,12 +47,11 @@ while [ $# -gt 0 ]; do
         --global)    MODE=global ;;
         --project)   MODE=project; PROJECT="${2:-}"; shift
                      [ -n "$PROJECT" ] || { echo "--project needs a path" >&2; exit 2; } ;;
-        --dsl)       WITH_DSL=1 ;;
         --notify)    WITH_NOTIFY=1 ;;
         --no-notify) WITH_NOTIFY=0 ;;
         --dry-run|-n) DRY=1 ;;
         --uninstall) MODE=uninstall ;;
-        -h|--help)   sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)   sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -202,8 +200,7 @@ if [ "$MODE" = uninstall ]; then
     for n in "$HOME/.local/bin/ubelix-notify.sh" "$HOME/.local/bin/notify-hook.sh"; do
         if [ -L "$n" ]; then act "unlink $n"; run rm -f "$n"; fi
     done
-    for n in "$HOME/.claude/skills/ubelix" "$HOME/.claude/skills/ubelix-dsl" \
-             "$HOME/.claude/skills/ubelix-notify"; do
+    for n in "$HOME/.claude/skills/ubelix" "$HOME/.claude/skills/ubelix-notify"; do
         if [ -L "$n" ]; then act "unlink $n"; run rm -f "$n"; else say "not linked: $n"; fi
     done
     strip_block "$HOME/.claude/CLAUDE.md"
@@ -263,9 +260,6 @@ skill in .claude/skills/ubelix/."
         mv "$stage" "$dest"
     }
     install_skill "$REPO/skills/ubelix" "$PROJECT/.claude/skills/ubelix"
-    if [ "$WITH_DSL" = 1 ]; then
-        install_skill "$REPO/skills/ubelix-dsl" "$PROJECT/.claude/skills/ubelix-dsl"
-    fi
     if [ "$WITH_NOTIFY" = 1 ]; then
         install_skill "$REPO/skills/ubelix-notify" "$PROJECT/.claude/skills/ubelix-notify"
     fi
@@ -279,7 +273,7 @@ skill in .claude/skills/ubelix/."
     echo
     echo "Note: --uninstall only reverses a global install. To remove this, delete the"
     echo "block marked '$BEGIN' from the three files and drop .claude/skills/ubelix"
-    echo "(plus .claude/skills/ubelix-dsl and .claude/skills/ubelix-notify if present)."
+    echo "(plus .claude/skills/ubelix-notify if present)."
     exit 0
 fi
 
@@ -309,11 +303,6 @@ fi
 echo
 echo "skills -> ~/.claude/skills"
 link "$REPO/skills/ubelix" "$HOME/.claude/skills/ubelix"
-if [ "$WITH_DSL" = 1 ]; then
-    link "$REPO/skills/ubelix-dsl" "$HOME/.claude/skills/ubelix-dsl"
-else
-    say "DSL layer not installed (pass --dsl if you want it)"
-fi
 if [ "$WITH_NOTIFY" = 1 ]; then
     link "$REPO/skills/ubelix-notify" "$HOME/.claude/skills/ubelix-notify"
 else

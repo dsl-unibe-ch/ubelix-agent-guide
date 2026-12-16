@@ -25,9 +25,9 @@ actually lives, so it loses little.
 ## Install
 
 ```bash
-git clone <this repo> ~/ubelix-agent-guide
+git clone https://github.com/BoiMat/ubelix-agent-guide.git ~/ubelix-agent-guide
 cd ~/ubelix-agent-guide
-./install.sh              # add --dsl if you are in the Data Science Lab
+./install.sh
 ```
 
 That symlinks the commands into `~/.local/bin`, installs the `ubelix` skill into
@@ -207,7 +207,6 @@ skills/ubelix/                  the skill — self-contained, so copying this on
   references/ondemand.md        the web UI and its limits
   references/failures.md        symptom → cause → fix
   references/upstream.md        where the official docs for each topic live
-skills/ubelix-dsl/              optional: Data Science Lab conventions
 skills/ubelix-notify/           optional: job start/finish/failure notifications
   SKILL.md                      how the two notification paths fit together
   bin/ubelix-notify.sh          setup, send, submit, watch, reap

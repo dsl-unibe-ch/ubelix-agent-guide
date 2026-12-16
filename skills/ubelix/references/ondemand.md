@@ -77,8 +77,8 @@ Deployment itself goes through UBELIX IT support.
 
 Visibility is not set in the app files: typical apps' `manifest.yml`, `form.yml` and
 `submit.yml.erb` name no group, and the deployed directories are world-readable. Access is
-granted on the UBELIX/OnDemand side through a per-app group (for example `<group>-ood-<app>`), which IT
-creates and which the project owner maintains. To avoid managing people by hand, IT can
+granted on the UBELIX/OnDemand side through a per-app group (for example
+`<group>-ood-<app>`), which IT creates and which the project owner maintains. To avoid managing people by hand, IT can
 make a larger group (for example the project's `rs_<project>` storage group) a member of it.
 
 Whether that nesting reaches a user is **not visible from the cluster**: `getent group
